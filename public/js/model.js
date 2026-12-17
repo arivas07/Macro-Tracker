@@ -65,10 +65,12 @@ export function stepKcal(steps, kg) {
 }
 
 // Formula expenditure for one day, with its parts.
-export function dayExpenditure(profile, kg, dayStr, steps, activities) {
+// `hours` is the real length of the day: 24 normally, more or less on a day
+// you crossed time zones (resting burn scales with it; steps and workouts don't).
+export function dayExpenditure(profile, kg, dayStr, steps, activities, hours = 24) {
   const rest = bmr(profile, kg, dayStr);
   if (rest == null) return null;
-  const base = rest * 1.2;
+  const base = rest * 1.2 * (hours / 24);
   let workout = 0;
   let overlap = 0;
   for (const a of activities || []) {
@@ -77,7 +79,20 @@ export function dayExpenditure(profile, kg, dayStr, steps, activities) {
   }
   const effectiveSteps = profile.step_overlap ? Math.max(0, (steps || 0) - overlap) : steps || 0;
   const walking = stepKcal(effectiveSteps, kg);
-  return { base, walking, workout, total: base + walking + workout };
+  return { base, walking, workout, total: base + walking + workout, hours };
+}
+
+// Real length of a calendar day from the UTC offsets seen on it (minutes).
+// Flying Tokyo -> Oregon on one date makes it ~41 h; Oregon -> New York ~21 h.
+export function dayHours(tzRows, dayStr) {
+  if (!tzRows?.length) return 24;
+  const by = tzRows.byDay || (tzRows.byDay = Object.fromEntries(tzRows.map((r) => [r.day, r])));
+  const today = by[dayStr];
+  if (!today) return 24;
+  const prev = by[addDays(dayStr, -1)];
+  const start = prev ? prev.last_offset : today.first_offset;
+  const h = 24 + (start - today.last_offset) / 60;
+  return Math.min(48, Math.max(12, h));
 }
 
 // ---------- dates ----------
@@ -140,7 +155,8 @@ export function buildModel(profile, history, fromDay, toDay, { openDay = null } 
   for (let d = fromDay; d <= toDay; d = addDays(d, 1)) {
     if (trendBy[d] != null) lastKg = trendBy[d];
     const kg = lastKg;
-    const exp = kg ? dayExpenditure(profile, kg, d, stepsBy[d] || 0, actsBy[d]) : null;
+    const hours = dayHours(history.tz, d);
+    const exp = kg ? dayExpenditure(profile, kg, d, stepsBy[d] || 0, actsBy[d], hours) : null;
     const food = foodBy[d];
     // The day in progress is never "complete", so it stays out of averages.
     const tracked = Boolean(food && food.n > 0) && !untracked.has(d) && d !== openDay;
@@ -155,6 +171,9 @@ export function buildModel(profile, history, fromDay, toDay, { openDay = null } 
       carbs: food?.carbs ?? null,
       fat: food?.fat ?? null,
       tracked,
+      hours,
+      workouts: (actsBy[d] || []).length,
+      workoutMinutes: (actsBy[d] || []).reduce((t, a) => t + (Number(a.minutes) || 0), 0),
       formula: exp ? exp.total : null,
       parts: exp,
     });
@@ -262,4 +281,44 @@ export function medalFor(net) {
   const n = Math.round(net);
   if (n < 0) return "gold";
   return n <= 300 ? "silver" : "bronze";
+}
+
+// ---------- weekly recap ----------
+export function weekStartOf(dayStr) {
+  const dow = new Date(dayStr + "T12:00:00Z").getUTCDay(); // Sunday-start weeks
+  return addDays(dayStr, -dow);
+}
+
+// Summary of one Sunday-Saturday week from buildModel's day rows.
+export function weekRecap(days, start) {
+  const end = addDays(start, 6);
+  const by = Object.fromEntries(days.map((d) => [d.day, d]));
+  const week = [];
+  for (let i = 0; i < 7; i++) if (by[addDays(start, i)]) week.push(by[addDays(start, i)]);
+  const tracked = week.filter((d) => d.balance != null);
+  const avg = (arr, f) => (arr.length ? arr.reduce((t, d) => t + f(d), 0) / arr.length : null);
+  const medals = { gold: 0, silver: 0, bronze: 0 };
+  for (const d of tracked) medals[medalFor(d.balance)]++;
+  const totalBalance = tracked.reduce((t, d) => t + d.balance, 0);
+  // Weight: trend at the end of the week vs the end of the week before.
+  const before = by[addDays(start, -1)]?.trend ?? week.find((d) => d.trend != null)?.trend ?? null;
+  const after = [...week].reverse().find((d) => d.trend != null)?.trend ?? null;
+  const stepDays = week.filter((d) => d.steps != null);
+  return {
+    start, end,
+    loggedDays: tracked.length,
+    medals,
+    avgIntake: avg(tracked, (d) => d.intake),
+    avgBurn: avg(tracked, (d) => d.expenditure),
+    avgBalance: avg(tracked, (d) => d.balance),
+    totalBalance,
+    // Untracked days are assumed to average like tracked ones.
+    expectedKg: tracked.length ? (totalBalance / tracked.length) * 7 / KCAL_PER_KG : null,
+    trendKg: before != null && after != null ? after - before : null,
+    avgProtein: avg(tracked, (d) => d.protein || 0),
+    workouts: week.reduce((t, d) => t + (d.workouts || 0), 0),
+    workoutMinutes: week.reduce((t, d) => t + (d.workoutMinutes || 0), 0),
+    avgSteps: avg(stepDays, (d) => d.steps),
+    travelDays: week.filter((d) => d.hours && Math.abs(d.hours - 24) >= 1).length,
+  };
 }

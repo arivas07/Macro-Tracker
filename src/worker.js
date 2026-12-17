@@ -1,7 +1,7 @@
 // MacTrack API: accounts, food / activity / steps / weight logs, and
 // Claude-powered macro estimates from photos or descriptions.
 import Anthropic from "@anthropic-ai/sdk";
-import { normalizeEstimate, parseLooseJson, splitDescription, missingParts, applyStatedKcal, mergeItems } from "./normalize.js";
+import { normalizeEstimate, parseLooseJson, splitDescription, missingParts, applyStatedKcal, mergeItems, memoryKey, relevantMemories, applyMemories } from "./normalize.js";
 
 const ESTIMATE_MODEL = "claude-opus-5-5";
 const ESTIMATES_PER_DAY = { claude: 80, free: 40 }; // free stays inside Workers AI's daily allowance
@@ -134,6 +134,16 @@ async function route(request, env, url) {
   if ((bc = pathname.match(/^\/api\/barcode\/(\d{6,14})$/)) && method === "GET") return barcodeLookup(bc[1]);
   if (pathname === "/api/estimate" && method === "POST") return estimate(request, env, userId);
 
+  if (pathname === "/api/whereami" && method === "GET") return whereAmI(request);
+  if (pathname === "/api/tz" && method === "PUT") return putTz(request, env, userId);
+  if (pathname === "/api/meals" && method === "GET") return listMeals(env, userId);
+  if (pathname === "/api/meals" && method === "POST") return saveMeal(request, env, userId);
+  if (pathname === "/api/memory" && method === "GET") return listMemory(env, userId);
+  if (pathname === "/api/memory" && method === "DELETE") {
+    await env.DB.prepare("DELETE FROM food_memory WHERE user_id = ? AND key = ?").bind(userId, text(url.searchParams.get("key"), 200)).run();
+    return json({ ok: true });
+  }
+
   if (pathname === "/api/foods" && method === "POST") return addFood(request, env, userId);
   if (pathname === "/api/activities" && method === "POST") return addActivity(request, env, userId);
   if (pathname === "/api/steps" && method === "PUT") return putSteps(request, env, userId);
@@ -145,6 +155,7 @@ async function route(request, env, url) {
     if (method === "DELETE") return del(env, "foods", m[1], userId);
     if (method === "PUT") return updateFood(request, env, userId, m[1]);
   }
+  if ((m = pathname.match(/^\/api\/meals\/(\d+)$/)) && method === "DELETE") return del(env, "saved_meals", m[1], userId);
   if ((m = pathname.match(/^\/api\/activities\/(\d+)$/)) && method === "DELETE") return del(env, "activities", m[1], userId);
   if ((m = pathname.match(/^\/api\/weights\/(\d{4}-\d{2}-\d{2})$/)) && method === "DELETE") {
     await env.DB.prepare("DELETE FROM weights WHERE user_id = ? AND day = ?").bind(userId, m[1]).run();
@@ -297,13 +308,14 @@ async function history(env, userId, url) {
   const from = day(url.searchParams.get("from"));
   const to = day(url.searchParams.get("to"));
   const q = (sql) => env.DB.prepare(sql).bind(userId, from, to).all();
-  const [foods, acts, steps, weights, flags] = await Promise.all([
+  const [foods, acts, steps, weights, flags, tz] = await Promise.all([
     q(`SELECT day, SUM(kcal) AS kcal, SUM(protein) AS protein, SUM(carbs) AS carbs, SUM(fat) AS fat, COUNT(*) AS n
        FROM foods WHERE user_id = ? AND day BETWEEN ? AND ? GROUP BY day`),
     q("SELECT day, kind, minutes, intensity, speed, incline, kcal_override FROM activities WHERE user_id = ? AND day BETWEEN ? AND ?"),
     q("SELECT day, steps FROM steps WHERE user_id = ? AND day BETWEEN ? AND ?"),
     q("SELECT day, kg FROM weights WHERE user_id = ? AND day BETWEEN ? AND ? ORDER BY day"),
     q("SELECT day, untracked FROM day_flags WHERE user_id = ? AND day BETWEEN ? AND ?"),
+    q("SELECT day, first_offset, last_offset FROM day_tz WHERE user_id = ? AND day BETWEEN date(?, '-1 day') AND ?"),
   ]);
   return json({
     foods: foods.results,
@@ -311,6 +323,7 @@ async function history(env, userId, url) {
     steps: steps.results,
     weights: weights.results,
     flags: flags.results,
+    tz: tz.results,
   });
 }
 
@@ -344,23 +357,95 @@ async function addFood(request, env, userId) {
   const items = Array.isArray(b.items) ? b.items : [b];
   if (items.length === 0 || items.length > 30) throw new HttpError(400, "Send between 1 and 30 foods.");
   const rows = items.map(foodFields);
-  await env.DB.batch(
-    rows.map((f) =>
+  const learned = items.map((it, i) => learnFields(it?.learn, rows[i].name)).filter(Boolean);
+  await env.DB.batch([
+    ...rows.map((f) =>
       env.DB.prepare(
         "INSERT INTO foods (user_id, day, meal, name, detail, kcal, protein, carbs, fat, source, confidence) VALUES (?,?,?,?,?,?,?,?,?,?,?)"
       ).bind(userId, f.day, f.meal, f.name, f.detail, f.kcal, f.protein, f.carbs, f.fat, f.source, f.confidence)
-    )
-  );
+    ),
+    ...learned.map((m) => rememberStmt(env, userId, m)),
+  ]);
   return json({ ok: true, added: rows.length });
 }
 
 async function updateFood(request, env, userId, id) {
   const f = foodFields(await body(request));
+  const before = await env.DB.prepare("SELECT name, kcal, detail FROM foods WHERE id = ? AND user_id = ?").bind(id, userId).first();
+  // A hand correction teaches MacTrack this food's real numbers.
+  if (before && (Math.abs(before.kcal - f.kcal) >= 1 || before.name !== f.name)) {
+    const m = learnFields({ kcal: f.kcal, protein: f.protein, carbs: f.carbs, fat: f.fat, portion: f.detail, ai_kcal: before.kcal }, f.name);
+    if (m) await rememberStmt(env, userId, m).run();
+  }
   await env.DB.prepare(
     "UPDATE foods SET day = ?, meal = ?, name = ?, detail = ?, kcal = ?, protein = ?, carbs = ?, fat = ? WHERE id = ? AND user_id = ?"
   )
     .bind(f.day, f.meal, f.name, f.detail, f.kcal, f.protein, f.carbs, f.fat, id, userId)
     .run();
+  return json({ ok: true });
+}
+
+// ---------- personal food memory, saved meals, travel ----------
+function learnFields(l, name) {
+  if (!l || typeof l !== "object") return null;
+  const key = memoryKey(name);
+  const kcal = Number(l.kcal);
+  if (!key || !Number.isFinite(kcal) || kcal < 0 || kcal > 10000) return null;
+  const g = (v) => Math.max(0, Math.min(2000, Number(v) || 0));
+  const ai = Number(l.ai_kcal);
+  return { key, name: text(name, 120), portion: text(l.portion, 120), kcal, protein: g(l.protein), carbs: g(l.carbs), fat: g(l.fat), ai_kcal: Number.isFinite(ai) ? ai : null };
+}
+function rememberStmt(env, userId, m) {
+  return env.DB.prepare(
+    `INSERT INTO food_memory (user_id, key, name, portion, kcal, protein, carbs, fat, ai_kcal) VALUES (?,?,?,?,?,?,?,?,?)
+     ON CONFLICT (user_id, key) DO UPDATE SET name = excluded.name, portion = excluded.portion, kcal = excluded.kcal,
+       protein = excluded.protein, carbs = excluded.carbs, fat = excluded.fat,
+       ai_kcal = COALESCE(excluded.ai_kcal, food_memory.ai_kcal), uses = food_memory.uses + 1, updated_at = datetime('now')`
+  ).bind(userId, m.key, m.name, m.portion, m.kcal, m.protein, m.carbs, m.fat, m.ai_kcal);
+}
+async function listMemory(env, userId) {
+  const r = await env.DB.prepare("SELECT key, name, portion, kcal, protein, carbs, fat, ai_kcal, uses FROM food_memory WHERE user_id = ? ORDER BY updated_at DESC LIMIT 300").bind(userId).all();
+  return json({ foods: r.results });
+}
+
+async function listMeals(env, userId) {
+  const r = await env.DB.prepare("SELECT id, name, items, uses FROM saved_meals WHERE user_id = ? ORDER BY uses DESC, id DESC LIMIT 50").bind(userId).all();
+  return json({ meals: r.results.map((m) => ({ ...m, items: JSON.parse(m.items) })) });
+}
+async function saveMeal(request, env, userId) {
+  const b = await body(request);
+  if (b.id) { // logged again: count it so favorites float to the top
+    await env.DB.prepare("UPDATE saved_meals SET uses = uses + 1 WHERE id = ? AND user_id = ?").bind(Number(b.id), userId).run();
+    return json({ ok: true });
+  }
+  const name = text(b.name, 80);
+  if (!name) throw new HttpError(400, "Give the meal a name.");
+  const items = (Array.isArray(b.items) ? b.items : []).slice(0, 20).map((i) => {
+    const f = foodFields({ ...i, day: "2000-01-01" });
+    return { name: f.name, detail: f.detail, kcal: f.kcal, protein: f.protein, carbs: f.carbs, fat: f.fat };
+  });
+  if (!items.length) throw new HttpError(400, "A meal needs at least one food.");
+  const r = await env.DB.prepare("INSERT INTO saved_meals (user_id, name, items) VALUES (?, ?, ?) RETURNING id").bind(userId, name, JSON.stringify(items)).first();
+  return json({ ok: true, id: r.id });
+}
+
+// Rough place from the network, used when GPS is off or unavailable.
+function whereAmI(request) {
+  const cf = request.cf || {};
+  const parts = [cf.city, cf.country === "US" ? cf.region : null, cf.country ? countryName(cf.country) : null].filter(Boolean);
+  return json({ label: parts.join(", ") || null, timezone: cf.timezone || null });
+}
+function countryName(code) {
+  try { return new Intl.DisplayNames(["en"], { type: "region" }).of(code); } catch { return code; }
+}
+
+async function putTz(request, env, userId) {
+  const b = await body(request);
+  const offset = Math.round(num(b.offset, { min: -14 * 60, max: 14 * 60, required: true, name: "offset" }));
+  await env.DB.prepare(
+    `INSERT INTO day_tz (user_id, day, first_offset, last_offset, zone) VALUES (?, ?, ?, ?, ?)
+     ON CONFLICT (user_id, day) DO UPDATE SET last_offset = excluded.last_offset, zone = excluded.zone, updated_at = datetime('now')`
+  ).bind(userId, day(b.day), offset, offset, text(b.zone, 64)).run();
   return json({ ok: true });
 }
 
@@ -541,6 +626,12 @@ async function estimate(request, env, userId) {
     lines.push("Answers to your earlier questions:");
     for (const a of answers) lines.push(`- ${text(a.question, 300)} -> ${text(a.answer, 300) || "(skipped)"}`);
   }
+  const memRows = (await env.DB.prepare("SELECT key, name, portion, kcal, protein, carbs, fat, uses FROM food_memory WHERE user_id = ? ORDER BY updated_at DESC LIMIT 300").bind(userId).all()).results;
+  const relevant = relevantMemories(memRows, `${description} ${answers.map((a) => a.answer).join(" ")}`);
+  if (relevant.length) {
+    lines.push("This person's own numbers for foods they have logged before. When the same food appears, use these, scaled to the portion:");
+    for (const m of relevant) lines.push(`- ${m.name}${m.portion ? ` (${m.portion})` : ""}: ${Math.round(m.kcal)} kcal, P ${Math.round(m.protein)} g, C ${Math.round(m.carbs)} g, F ${Math.round(m.fat)} g`);
+  }
   if (forceEstimate) lines.push("A best guess is required now: set status to \"estimate\" and ask nothing further.");
 
   const raw = engine === "claude"
@@ -581,6 +672,8 @@ async function estimate(request, env, userId) {
     }
   }
   if (parts.some((p) => p.kcal)) applyStatedKcal(result, parts);
+  const usedMem = applyMemories(result, memRows, parts);
+  if (usedMem.length) result.notes = `${result.notes} Used your own numbers for ${usedMem.map((m) => m.name).join(", ")}.`.trim();
 
   if (forceEstimate) {
     result.status = "estimate";

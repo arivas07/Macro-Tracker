@@ -145,3 +145,64 @@ test("nothing extra is called when the model lists every food", async () => {
   assert.equal(calls, 1);
   assert.equal(out.items.length, 2);
 });
+
+test("food memory: corrected numbers are reused for the same food", async () => {
+  const { memoryKey, relevantMemories, applyMemories, splitDescription } = await import("../src/normalize.js");
+  assert.equal(memoryKey("Scrambled eggs"), memoryKey("eggs, scrambled"));
+  const mem = [
+    { key: memoryKey("Scrambled eggs"), name: "Scrambled eggs", portion: "large scoop", kcal: 250, protein: 16, carbs: 2, fat: 19, uses: 3 },
+    { key: memoryKey("Pad thai"), name: "Pad thai", portion: "1 plate", kcal: 820, protein: 30, carbs: 95, fat: 34, uses: 1 },
+  ];
+  assert.deepEqual(relevantMemories(mem, "cafeteria eggs and bacon").map((m) => m.name), ["Scrambled eggs"]);
+  const result = normalizeEstimate({ status: "estimate", items: [{ name: "Scrambled Eggs", kcal: 180, protein_g: 12, carbs_g: 1, fat_g: 14 }, { name: "Bacon", kcal: 80 }] });
+  const used = applyMemories(result, mem, splitDescription("eggs and a bit of bacon"));
+  assert.equal(used.length, 1);
+  assert.equal(result.items[0].kcal, 250);
+  assert.equal(result.items[0].memory, true);
+  assert.ok(result.kcal_high >= 330);
+  // A number typed in this request wins over memory.
+  const r2 = normalizeEstimate({ status: "estimate", items: [{ name: "Scrambled eggs", kcal: 180 }] });
+  assert.equal(applyMemories(r2, mem, splitDescription("scrambled eggs for 200 calories")).length, 0);
+});
+
+test("estimate uses memories and logging a correction stores it", async () => {
+  const stmts = [];
+  const memRow = { key: "egg scrambled", name: "Scrambled eggs", portion: "large scoop", kcal: 250, protein: 16, carbs: 2, fat: 19, uses: 2 };
+  const db = {
+    prepare(sql) {
+      const st = {
+        args: [],
+        bind: (...a) => { st.args = a; return st; },
+        first: async () => (sql.includes("FROM sessions") ? { user_id: 1 } : sql.includes("estimate_usage") ? { count: 1 } : null),
+        all: async () => ({ results: sql.includes("FROM food_memory") ? [memRow] : [] }),
+        run: async () => ({ meta: {} }),
+      };
+      stmts.push({ sql, st });
+      return st;
+    },
+    batch: async (list) => list.map(() => ({ meta: {} })),
+  };
+  let prompt;
+  const env = { DB: db, AI: { run: async (m, input) => { prompt = input.messages[1].content; return { response: { status: "estimate", items: [{ name: "Scrambled eggs", portion: "1 scoop", kcal: 170, protein_g: 12, carbs_g: 1, fat_g: 13 }] } }; } } };
+  const out = await (await worker.fetch(req("/api/estimate", { description: "cafeteria eggs" }), env)).json();
+  assert.match(prompt, /own numbers/);
+  assert.match(prompt, /Scrambled eggs \(large scoop\): 250 kcal/);
+  assert.equal(out.items[0].kcal, 250);
+
+  stmts.length = 0;
+  const res = await worker.fetch(req("/api/foods", { items: [{ day: "2026-12-17", name: "Cafeteria eggs", kcal: 300, protein: 18, carbs: 2, fat: 24, source: "describe", learn: { kcal: 300, protein: 18, carbs: 2, fat: 24, portion: "large scoop", ai_kcal: 170 } }] }), env);
+  assert.equal(res.status, 200);
+  const mem = stmts.find((x) => x.sql.includes("INSERT INTO food_memory"));
+  assert.ok(mem, "memory upsert sent");
+  assert.equal(mem.st.args[1], "cafeteria egg");
+  assert.equal(mem.st.args[4], 300);
+  assert.equal(mem.st.args[8], 170);
+});
+
+test("whereami reads Cloudflare's network location", async () => {
+  const r = new Request("https://x.test/api/whereami", { headers: { authorization: "Bearer t" } });
+  Object.defineProperty(r, "cf", { value: { city: "Kyoto", country: "JP", timezone: "Asia/Tokyo" } });
+  const out = await (await worker.fetch(r, { DB: fakeDb() })).json();
+  assert.equal(out.label, "Kyoto, Japan");
+  assert.equal(out.timezone, "Asia/Tokyo");
+});

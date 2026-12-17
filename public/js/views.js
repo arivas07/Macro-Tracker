@@ -1,6 +1,8 @@
 import { api, auth } from "./api.js";
+import { addSnap, listSnaps, deleteSnap, retrySnap } from "./snaps.js";
+import { detectPlace, cachedPlace, placeMode, setPlaceOverride } from "./place.js";
 import {
-  ACTIVITIES, activityKcal, addDays, medalFor, buildModel, daysBetween, fmtWeight, fromKg, toKg, targetFor, KG_PER_LB, KCAL_PER_KG,
+  ACTIVITIES, activityKcal, addDays, medalFor, weekRecap, weekStartOf, buildModel, daysBetween, fmtWeight, fromKg, toKg, targetFor, KG_PER_LB, KCAL_PER_KG,
 } from "./model.js";
 import { renderChart, shortDate } from "./charts.js";
 
@@ -133,7 +135,14 @@ export async function renderToday() {
     view().innerHTML = `<h1>Welcome</h1><div class="card"><p>First, add your height, weight and age so MacTrack can estimate what you burn.</p><a class="btn block" href="#/me">Set up my profile</a></div>`;
     return;
   }
-  const [dayData, hist] = await Promise.all([api("GET", `/api/day?date=${d}`), loadHistory()]);
+  let dayData, hist;
+  try {
+    [dayData, hist] = await Promise.all([api("GET", `/api/day?date=${d}`), loadHistory()]);
+  } catch (err) {
+    if (err.status === 0) return renderTodayOffline();
+    throw err;
+  }
+  const snaps = (await listSnaps().catch(() => [])).filter((x) => x.day === d);
   const latest = d > localDay() ? d : localDay();
   const model = modelFor(hist, latest);
   const row = model.days.find((r) => r.day === d) || model.days[model.days.length - 1];
@@ -146,7 +155,7 @@ export async function renderToday() {
   const factor = model.calibration.factor;
   const liveParts = buildModel(
     { ...p, start_weight_kg: kg },
-    { foods: [], activities: dayData.activities, steps: dayData.steps ? [{ day: d, steps: stepsN }] : [], weights: [], flags: [] },
+    { foods: [], activities: dayData.activities, steps: dayData.steps ? [{ day: d, steps: stepsN }] : [], weights: [], flags: [], tz: hist.data.tz },
     d, d
   ).days[0]?.parts;
   const burn = liveParts ? liveParts.total * factor : null;
@@ -163,6 +172,7 @@ export async function renderToday() {
       <button class="icon-btn" id="next" aria-label="Next day" ${d >= localDay() ? "disabled" : ""}>›</button>
     </div>
     ${weekStrip(model, d)}
+    ${recapBanner(model, d)}
 
     <div class="card hero">
       ${eaten === 0 ? `<div class="big">${k(burn)}</div><div class="label">kcal estimated burn${isToday ? " today" : ""}</div>` : `
@@ -189,9 +199,10 @@ export async function renderToday() {
     </div>
 
     <div class="card">
-      <div class="row spread"><h2>Food</h2><a class="btn small" href="#/add">＋ Add</a></div>
+      <div class="row spread"><h2>Food</h2>${foodButtons()}</div>
       <ul class="list">
-        ${dayData.foods.length ? dayData.foods.map(foodRow).join("") : `<li class="empty">Nothing logged yet.</li>`}
+        ${snaps.map(snapRow).join("")}
+        ${dayData.foods.length ? dayData.foods.map(foodRow).join("") : snaps.length ? "" : `<li class="empty">Nothing logged yet. Tap Snap, take a photo, and you're done.</li>`}
       </ul>
     </div>
 
@@ -217,10 +228,11 @@ export async function renderToday() {
     <div class="card">
       <h2>Where the burn comes from</h2>
       <ul class="list small">
-        <li><div class="grow">Resting + daily life</div><div class="num">${k(liveParts.base * factor)}</div></li>
+        <li><div class="grow">Resting + daily life${Math.abs(liveParts.hours - 24) >= 1 ? ` <span class="pill">✈︎ ${Math.round(liveParts.hours)}-hour day</span>` : ""}</div><div class="num">${k(liveParts.base * factor)}</div></li>
         <li><div class="grow">Steps${stepsN ? ` (${stepsN.toLocaleString()})` : ""}</div><div class="num">${k(liveParts.walking * factor)}</div></li>
         <li><div class="grow">Workouts</div><div class="num">${k(liveParts.workout * factor)}</div></li>
       </ul>
+      ${Math.abs(liveParts.hours - 24) >= 1 ? `<p class="tiny" style="margin-top:8px">You changed time zones, so this date lasted about ${Math.round(liveParts.hours)} hours for you. Resting burn is scaled to match; steps and workouts count as logged.</p>` : ""}
       <p class="tiny" style="margin-top:8px">${model.calibration.confidence > 0
         ? (Math.abs(factor - 1) < 0.015 ? "Checked against your weight trend: the formula matches you well." : `Adjusted ${factor >= 1 ? "up" : "down"} ${Math.abs((factor - 1) * 100).toFixed(0)}% to match your real weight trend.`)
         : "Not calibrated yet. Log food and weigh in for 2+ weeks and this will adjust to your body."}</p>
@@ -237,6 +249,9 @@ export async function renderToday() {
     </div>`;
 
   wireWeekStrip();
+  wireFoodButtons(d);
+  wireSnapRows();
+  wireRecapBanner();
   const go = (n) => { state.day = addDays(d, n); renderToday(); };
   view().querySelector("#prev").onclick = () => go(-1);
   view().querySelector("#next").onclick = () => go(1);
@@ -375,6 +390,133 @@ function wireWeekStrip() {
   }));
 }
 
+// ---------- Snap & go (Today) ----------
+function foodButtons() {
+  return `<div class="row" style="gap:6px">
+    <label class="btn small ghost" style="margin:0">📷 Snap<input type="file" accept="image/*" capture="environment" id="snapFile" hidden></label>
+    <a class="btn small ghost" href="#/add?scan">▦ Scan</a>
+    <a class="btn small" href="#/add">＋</a></div>`;
+}
+
+function wireFoodButtons(d) {
+  const f = view().querySelector("#snapFile");
+  if (!f) return;
+  f.onchange = async () => {
+    if (!f.files[0]) return;
+    let image;
+    try {
+      image = await shrinkImage(f.files[0]);
+    } catch {
+      return toast("Couldn't read that photo. Try another.");
+    }
+    // Don't hold the photo hostage to a slow GPS fix.
+    const place = await Promise.race([detectPlace({ fallback: state.me.profile.location }), new Promise((r) => setTimeout(() => r(cachedPlace()), 2500))]);
+    await addSnap({ day: d, meal: d === localDay() ? defaultMeal() : "meal", image, location: place?.label || state.me.profile.location || null });
+    toast(navigator.onLine ? "Got it. Estimating in the background…" : "Saved. It'll be estimated when you're back online.");
+    renderToday();
+  };
+}
+
+function snapRow(x) {
+  const status = x.status === "failed"
+    ? `<span style="color:var(--bad)">Couldn't estimate: ${esc(x.error || "unknown error")}</span>`
+    : x.status === "working" || (x.status === "waiting" && navigator.onLine) ? `<span class="spinner" style="width:12px;height:12px;border-width:2px;vertical-align:-1px"></span> Estimating…` : "Waiting for a connection";
+  return `<li class="snaprow">
+    <img src="${x.image}" alt="" class="thumb">
+    <div class="grow"><div class="name">📷 Snapped ${new Date(x.created).toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit" })}</div><div class="sub">${status}</div></div>
+    ${x.status === "failed" ? `<button class="btn small ghost" data-retry="${x.id}">Retry</button>` : ""}
+    <button class="icon-btn" data-del-snap="${x.id}" aria-label="Delete snap">✕</button>
+  </li>`;
+}
+
+function wireSnapRows() {
+  view().querySelectorAll("[data-retry]").forEach((b) => (b.onclick = async () => { await retrySnap(b.dataset.retry); renderToday(); }));
+  view().querySelectorAll("[data-del-snap]").forEach((b) => (b.onclick = async () => {
+    if (!confirm("Delete this photo without logging it?")) return;
+    await deleteSnap(b.dataset.delSnap);
+    renderToday();
+  }));
+}
+
+// Today when the network is down: snaps and manual entries still work.
+async function renderTodayOffline() {
+  const d = state.day;
+  const snaps = (await listSnaps().catch(() => [])).filter((x) => x.day === d);
+  view().innerHTML = `
+    <div class="datebar"><span></span><h1>${dayLabel(d)}</h1><span></span></div>
+    <div class="card"><p><b>You're offline.</b></p><p class="small muted">Snap your food anyway: photos are kept on your phone and estimated as soon as you're back online. Manual entries sync too.</p></div>
+    <div class="card">
+      <div class="row spread"><h2>Food</h2>${foodButtons()}</div>
+      <ul class="list">${snaps.map(snapRow).join("") || `<li class="empty">No snaps waiting.</li>`}</ul>
+    </div>`;
+  wireFoodButtons(d);
+  wireSnapRows();
+}
+
+// ---------- weekly recap ----------
+function recapBanner(model, d) {
+  const today = localDay();
+  if (d !== today) return "";
+  const dow = new Date(today + "T12:00:00").getDay();
+  if (dow > 2) return ""; // Sunday to Tuesday only
+  const start = addDays(weekStartOf(today), -7);
+  if (localStorage.getItem("mt_recap_seen") === start) return "";
+  const r = weekRecap(model.days, start);
+  if (!r.loggedDays) return "";
+  return `<a class="card recapbanner" href="#/trends?recap=${start}" id="recapBanner">
+    <div class="grow"><div class="small"><b>Last week</b> · ${medalTally(r.medals)}</div>
+    <div class="tiny">${r.avgBalance < 0 ? "Avg deficit" : "Avg surplus"} ${k(Math.abs(r.avgBalance))} kcal/day · tap for your recap</div></div>
+    <button class="icon-btn" id="recapX" aria-label="Dismiss">✕</button></a>`;
+}
+function wireRecapBanner() {
+  const x = view().querySelector("#recapX");
+  if (!x) return;
+  x.onclick = (e) => {
+    e.preventDefault();
+    localStorage.setItem("mt_recap_seen", addDays(weekStartOf(localDay()), -7));
+    view().querySelector("#recapBanner").remove();
+  };
+}
+function medalTally(m) {
+  return ["gold", "silver", "bronze"].map((x) => `<span class="tally ${x}">${star(x, 12)}${m[x]}</span>`).join(" ");
+}
+
+function drawRecap(el, model) {
+  const today = localDay();
+  const thisWeek = weekStartOf(today);
+  const first = model.days.find((x) => x.intake)?.day || today;
+  const start = state.recapWeek;
+  const r = weekRecap(model.days, start);
+  const u = units();
+  const lbs = (kgv) => (kgv == null ? "–" : `${kgv > 0 ? "+" : kgv < 0 ? "−" : ""}${Math.abs(u === "metric" ? kgv : kgv / KG_PER_LB).toFixed(1)} ${wUnit()}`);
+  const prev = weekRecap(model.days, addDays(start, -7));
+  const fmt = (dd) => new Date(dd + "T12:00:00").toLocaleDateString(undefined, { month: "short", day: "numeric" });
+  const inProgress = start === thisWeek;
+  el.innerHTML = `
+    <div class="row spread">
+      <button class="icon-btn" id="rPrev" ${start <= weekStartOf(first) ? "disabled" : ""} aria-label="Previous week">‹</button>
+      <div style="text-align:center"><h2 style="margin:0">${inProgress ? "This week so far" : "Week recap"}</h2><div class="tiny">${fmt(r.start)} – ${fmt(r.end)}</div></div>
+      <button class="icon-btn" id="rNext" ${inProgress ? "disabled" : ""} aria-label="Next week">›</button>
+    </div>
+    ${!r.loggedDays ? `<p class="small muted" style="text-align:center;margin-top:10px">No fully logged days this week.</p>` : `
+    <div class="recapmedals">${["gold", "silver", "bronze"].map((m) => `<div>${star(m, 30)}<b class="num">${r.medals[m]}</b><span class="tiny">${m === "gold" ? "deficit" : m === "silver" ? "≤300 over" : "300+ over"}</span></div>`).join("")}</div>
+    <div class="tiles" style="margin:12px 0 0">
+      <div class="tile"><div class="k">Avg ${r.avgBalance < 0 ? "deficit" : "surplus"}</div><div class="v num" style="color:${r.avgBalance < 0 ? "var(--deficit)" : "var(--surplus)"}">${k(Math.abs(r.avgBalance))}</div><div class="s">${prev.loggedDays ? `${r.avgBalance < prev.avgBalance ? "▼" : "▲"} ${k(Math.abs(r.avgBalance - prev.avgBalance))} vs week before` : `${r.loggedDays} logged days`}</div></div>
+      <div class="tile"><div class="k">Eaten · burned</div><div class="v num" style="font-size:18px">${k(r.avgIntake)} · ${k(r.avgBurn)}</div><div class="s">kcal per day, average</div></div>
+      <div class="tile"><div class="k">Weight: logs said</div><div class="v num">${lbs(r.expectedKg)}</div><div class="s">from your calorie balance</div></div>
+      <div class="tile"><div class="k">Weight: scale trend</div><div class="v num">${lbs(r.trendKg)}</div><div class="s">${r.trendKg == null ? "weigh in to compare" : Math.abs(r.trendKg - r.expectedKg) < (u === "metric" ? 0.25 : 0.25 * KG_PER_LB * 2) ? "close match" : r.trendKg < r.expectedKg ? "lost more than logged" : "lost less than logged"}</div></div>
+    </div>
+    <ul class="list small" style="margin-top:10px">
+      <li><div class="grow">Workouts</div><div class="num">${r.workouts}${r.workoutMinutes ? ` · ${Math.round(r.workoutMinutes / 6) / 10} h` : ""}</div></li>
+      <li><div class="grow">Avg steps</div><div class="num">${r.avgSteps == null ? "–" : Math.round(r.avgSteps).toLocaleString()}</div></li>
+      <li><div class="grow">Avg protein</div><div class="num">${Math.round(r.avgProtein)} g</div></li>
+      ${r.travelDays ? `<li><div class="grow">Travel days (time-zone change)</div><div class="num">${r.travelDays}</div></li>` : ""}
+    </ul>
+    <p class="tiny" style="margin-top:8px">${inProgress ? "Today isn't counted until it's over." : "Scale trend and logs rarely match exactly in one week (water, salt, timing). Over a few weeks the maintenance calibration uses the gap to fit your real burn."}</p>`}`;
+  el.querySelector("#rPrev").onclick = () => { state.recapWeek = addDays(start, -7); drawRecap(el, model); };
+  el.querySelector("#rNext").onclick = () => { state.recapWeek = addDays(start, 7); drawRecap(el, model); };
+}
+
 function goalWords(p) {
   const r = p.goal_rate_kg_week;
   const amt = units() === "metric" ? `${Math.abs(r).toFixed(2).replace(/0$/, "")} kg` : `${(Math.abs(r) / KG_PER_LB).toFixed(1)} lb`;
@@ -420,6 +562,12 @@ function defaultMeal() {
 
 export function renderAdd() {
   stopScanner();
+  if (location.hash.includes("?scan")) {
+    history.replaceState(null, "", "#/add");
+    state.foodMode = "package";
+    state.pkg = null;
+    state.autoScan = true;
+  }
   const mode = state.foodMode;
   if (!state.estimate) state.estimate = { meal: defaultMeal(), image: null, description: "", answers: [], result: null, busy: false };
   const est = state.estimate;
@@ -427,13 +575,14 @@ export function renderAdd() {
 
   view().innerHTML = `
     <h1>Add food</h1>
-    <p class="small muted" style="margin-top:-8px">Logging to <b>${dayLabel(state.day)}</b>${state.me.profile.location ? ` · in ${esc(state.me.profile.location)}` : ""}</p>
+    <p class="small muted" style="margin-top:-8px">Logging to <b>${dayLabel(state.day)}</b> · <button class="linkbtn" id="place">${placeLabel()}</button></p>
     <div class="chips" id="meals">${["breakfast", "lunch", "dinner", "snack", "drink"].map((m) => `<button class="chip ${est.meal === m ? "on" : ""}" data-meal="${m}">${m[0].toUpperCase() + m.slice(1)}</button>`).join("")}</div>
     <div class="seg modes" id="modes">
       ${[["photo", "📷", "Photo"], ["describe", "💬", "Describe"], ["package", "▦", "Package"], ["manual", "✎", "Manual"], ["recent", "↺", "Recent"]].map(([m, i, l]) => `<button data-mode="${m}" class="${mode === m ? "on" : ""}"><span class="si">${i}</span>${l}</button>`).join("")}
     </div>
     <div id="pane"></div>`;
   view().querySelectorAll("[data-meal]").forEach((b) => (b.onclick = () => { est.meal = b.dataset.meal; renderAdd(); }));
+  wirePlace();
   view().querySelectorAll("[data-mode]").forEach((b) => (b.onclick = () => { state.foodMode = b.dataset.mode; renderAdd(); }));
   const pane = view().querySelector("#pane");
 
@@ -460,7 +609,10 @@ function renderEstimatePane(pane, mode) {
         <textarea id="desc" placeholder="e.g. shared with 2 people, cooked in butter, large size">${esc(est.description)}</textarea></label>` : `
       <label>What did you eat?
         <textarea id="desc" placeholder="e.g. chicken shawarma wrap from a street stand in Istanbul, plus a can of Coke">${esc(est.description)}</textarea></label>`}
-    ${!r ? `<button class="btn block" id="go" ${est.busy ? "disabled" : ""}>${est.busy ? `<span class="spinner"></span> Estimating…` : "Estimate"}</button>` : ""}
+    ${!r && mode === "photo" && est.image && !est.busy ? `
+      <div class="grid2"><button class="btn" id="snapgo">Log now, check later</button><button class="btn ghost" id="go">Estimate first</button></div>
+      <p class="tiny" style="margin-top:6px">"Log now" estimates in the background (even offline) and adds it to your day. You can edit it anytime.</p>` :
+    !r ? `<button class="btn block" id="go" ${est.busy ? "disabled" : ""}>${est.busy ? `<span class="spinner"></span> Estimating…` : "Estimate"}</button>` : ""}
     <div id="result"></div>`;
 
   const desc = pane.querySelector("#desc");
@@ -481,6 +633,14 @@ function renderEstimatePane(pane, mode) {
   }
   const go = pane.querySelector("#go");
   if (go) go.onclick = () => runEstimate(mode, false);
+  const snapgo = pane.querySelector("#snapgo");
+  if (snapgo) snapgo.onclick = async () => {
+    snapgo.disabled = true;
+    await addSnap({ day: state.day, meal: est.meal, image: est.image, note: est.description, location: currentPlace() });
+    state.estimate = null;
+    toast(navigator.onLine ? "Logged. Estimating in the background…" : "Saved. It'll be estimated when you're back online.");
+    location.hash = "#/";
+  };
   if (r) renderResult(pane.querySelector("#result"), mode);
 }
 
@@ -494,6 +654,7 @@ async function runEstimate(mode, force) {
     const res = await api("POST", "/api/estimate", {
       image: mode === "photo" ? est.image : null,
       description: est.description,
+      location: currentPlace(),
       answers: est.answers,
       meal: est.meal,
       force,
@@ -534,7 +695,7 @@ function renderResult(el, mode) {
       <div class="items">
         ${r.items.map((it, i) => `
           <div class="item" data-i="${i}">
-            <div><input data-f="name" value="${esc(it.name)}" aria-label="Name"><div class="tiny" style="margin-top:3px">${esc(it.portion)}</div></div>
+            <div><input data-f="name" value="${esc(it.name)}" aria-label="Name"><div class="tiny" style="margin-top:3px">${esc(it.portion)}${it.memory ? ` <span class="pill">your number</span>` : it.stated ? ` <span class="pill">as you said</span>` : ""}</div></div>
             <input data-f="kcal" type="number" inputmode="decimal" value="${it.kcal}" aria-label="Calories">
             <div class="macro-inputs">
               <div class="mi"><label>Protein g</label><input data-f="protein_g" type="number" inputmode="decimal" value="${it.protein_g}"></div>
@@ -547,7 +708,11 @@ function renderResult(el, mode) {
         <span class="small muted" style="align-self:center">I ate:</span>
         ${[["0.5", "½"], ["0.75", "¾"], ["1", "All"], ["1.5", "1½×"], ["2", "2×"]].map(([v, l]) => `<button class="chip ${v === "1" ? "on" : ""}" data-scale="${v}">${l}</button>`).join("")}
       </div>
-      ${r.items.length ? `<button class="btn block" id="log">Log it</button>` : ""}
+      ${r.items.length ? `
+        <label class="row" style="color:var(--text-2);margin:4px 0 8px"><input type="checkbox" id="saveMeal" style="width:auto"> Save as a meal for one-tap logging</label>
+        <input id="mealName" value="${esc(r.meal_name || "")}" placeholder="Meal name" hidden style="margin-bottom:10px">
+        <button class="btn block" id="log">Log it</button>
+        <p class="tiny" style="margin-top:6px">Fix any number before logging and MacTrack remembers it for next time.</p>` : ""}
       <button class="btn ghost block" id="reset" style="margin-top:8px">Start over</button>
     </div>`;
 
@@ -585,10 +750,12 @@ function renderResult(el, mode) {
   const force = el.querySelector("#force");
   if (force) force.onclick = () => { collect(); runEstimate(mode, true); };
   el.querySelector("#reset").onclick = () => { state.estimate = null; renderAdd(); };
+  const saveMeal = el.querySelector("#saveMeal");
+  if (saveMeal) saveMeal.onchange = () => (el.querySelector("#mealName").hidden = !saveMeal.checked);
   const log = el.querySelector("#log");
   if (log) log.onclick = async () => {
     log.disabled = true;
-    const rows = items.filter((i) => i.kcal > 0 || i.protein_g > 0).map((i) => ({
+    const rows = items.map((i, idx) => ({ ...i, learn: learnFor(r.items[idx], i) })).filter((i) => i.kcal > 0 || i.protein_g > 0).map((i) => ({
       day: state.day,
       meal: est.meal,
       name: i.name,
@@ -599,9 +766,14 @@ function renderResult(el, mode) {
       fat: Math.round(i.fat_g * scale),
       source: mode,
       confidence: r.confidence,
+      learn: i.learn,
     }));
     try {
       await api("POST", "/api/foods", { items: rows });
+      if (saveMeal?.checked) {
+        const name = el.querySelector("#mealName").value.trim() || r.meal_name || "Meal";
+        await api("POST", "/api/meals", { name, items: rows.map(({ learn, ...x }) => x) }).catch((e) => toast(e.message));
+      }
       invalidate();
       state.estimate = null;
       toast(`Logged ${k(rows.reduce((s, x) => s + x.kcal, 0))} kcal`);
@@ -610,6 +782,45 @@ function renderResult(el, mode) {
       toast(err.message);
       log.disabled = false;
     }
+  };
+}
+
+// What to teach the food memory: numbers the person changed, typed, or confirmed.
+function learnFor(orig, now) {
+  if (!orig) return undefined;
+  const changedKcal = Math.abs(now.kcal - orig.kcal) > Math.max(15, orig.kcal * 0.1);
+  const renamed = now.name.trim().toLowerCase() !== orig.name.trim().toLowerCase();
+  if (!changedKcal && !renamed && !orig.stated && !orig.memory) return undefined;
+  return {
+    kcal: now.kcal, protein: now.protein_g, carbs: now.carbs_g, fat: now.fat_g, portion: orig.portion,
+    ai_kcal: orig.memory || orig.stated ? null : orig.kcal,
+  };
+}
+
+// ---------- location for estimates ----------
+function currentPlace() {
+  return cachedPlace()?.label || state.me.profile.location || null;
+}
+function placeLabel() {
+  const c = cachedPlace();
+  if (c) return `📍 ${esc(c.label)}${c.source === "you" ? "" : ""}`;
+  if (placeMode.get() === "manual") return state.me.profile.location ? `in ${esc(state.me.profile.location)}` : "set location";
+  return `📍 finding you…`;
+}
+function wirePlace() {
+  const b = view().querySelector("#place");
+  if (!b) return;
+  if (!cachedPlace() && placeMode.get() !== "manual") {
+    detectPlace({ fallback: state.me.profile.location }).then((pl) => {
+      const el = view().querySelector("#place");
+      if (el) el.innerHTML = pl ? `📍 ${esc(pl.label)}` : "set location";
+    });
+  }
+  b.onclick = () => {
+    const v = prompt("Where are you eating? (city, country)", currentPlace() || "");
+    if (v === null) return;
+    setPlaceOverride(v.trim());
+    b.innerHTML = v.trim() ? `📍 ${esc(v.trim())}` : placeLabel();
   };
 }
 
@@ -660,10 +871,26 @@ function renderManualPane(pane) {
 
 async function renderRecentPane(pane) {
   pane.innerHTML = `<p class="muted"><span class="spinner"></span></p>`;
-  const { foods } = await api("GET", "/api/recent-foods");
-  pane.innerHTML = `<div class="card"><ul class="list">${foods.map((f, i) => `
+  const [{ foods }, { meals }] = await Promise.all([api("GET", "/api/recent-foods"), api("GET", "/api/meals")]);
+  pane.innerHTML = `${meals.length ? `<div class="card"><h2>Saved meals</h2><ul class="list">${meals.map((m, i) => `
+    <li><div class="grow"><div class="name">${esc(m.name)}</div><div class="sub">${m.items.map((x) => esc(x.name)).join(", ")}</div></div>
+    <div class="kc num">${k(m.items.reduce((t, x) => t + x.kcal, 0))}</div>
+    <button class="btn small" data-meal-log="${i}">＋</button><button class="icon-btn" data-meal-del="${m.id}" aria-label="Delete meal">✕</button></li>`).join("")}</ul></div>` : ""}
+    <div class="card"><h2>Recent foods</h2><ul class="list">${foods.map((f, i) => `
     <li><div class="grow"><div class="name">${esc(f.name)}</div><div class="sub">${f.detail ? esc(f.detail) + " · " : ""}P ${Math.round(f.protein)} · C ${Math.round(f.carbs)} · F ${Math.round(f.fat)}</div></div>
     <div class="kc num">${k(f.kcal)}</div><button class="btn small" data-add="${i}">＋</button></li>`).join("") || `<li class="empty">Foods you log show up here for one-tap repeats.</li>`}</ul></div>`;
+  pane.querySelectorAll("[data-meal-log]").forEach((b) => (b.onclick = async () => {
+    const m = meals[Number(b.dataset.mealLog)];
+    const r = await api("POST", "/api/foods", { items: m.items.map((x) => ({ ...x, day: state.day, meal: state.estimate.meal, source: "recent" })) }, { queue: true });
+    if (!r?.queued) api("POST", "/api/meals", { id: m.id }).catch(() => {});
+    invalidate();
+    toast(r?.queued ? "Saved offline" : `Logged ${m.name}`);
+  }));
+  pane.querySelectorAll("[data-meal-del]").forEach((b) => (b.onclick = async () => {
+    if (!confirm("Delete this saved meal?")) return;
+    await api("DELETE", `/api/meals/${b.dataset.mealDel}`);
+    renderRecentPane(pane);
+  }));
   pane.querySelectorAll("[data-add]").forEach((b) => (b.onclick = async () => {
     const f = foods[Number(b.dataset.add)];
     const r = await api("POST", "/api/foods", { day: state.day, meal: state.estimate.meal, name: f.name, detail: f.detail, kcal: f.kcal, protein: f.protein, carbs: f.carbs, fat: f.fat, source: "recent" }, { queue: true });
@@ -754,6 +981,9 @@ export async function renderTrends() {
   const hist = await loadHistory();
   const today = localDay();
   const model = modelFor(hist, today);
+  const qWeek = location.hash.match(/recap=(\d{4}-\d{2}-\d{2})/)?.[1];
+  if (qWeek) { state.recapWeek = qWeek; history.replaceState(null, "", "#/trends"); }
+  if (!state.recapWeek) state.recapWeek = addDays(weekStartOf(today), -7);
   const range = state.trendRange;
   const from = addDays(today, -(range - 1));
   const days = model.days.filter((d) => d.day >= from);
@@ -773,6 +1003,7 @@ export async function renderTrends() {
 
   view().innerHTML = `
     <h1>Trends</h1>
+    <div class="card" id="recap"></div>
     <div class="seg" id="range">${[[14, "2 weeks"], [30, "Month"], [90, "3 months"]].map(([n, l]) => `<button data-r="${n}" class="${range === n ? "on" : ""}">${l}</button>`).join("")}</div>
     <div class="tiles">
       <div class="tile"><div class="k">Avg eaten</div><div class="v num">${k(avgIn)}</div><div class="s">${tracked.length} logged days</div></div>
@@ -824,6 +1055,7 @@ export async function renderTrends() {
     </div>`;
 
   view().querySelectorAll("[data-r]").forEach((b) => (b.onclick = () => { state.trendRange = Number(b.dataset.r); renderTrends(); }));
+  drawRecap(view().querySelector("#recap"), model);
 
   const measured = Object.fromEntries(hist.data.weights.map((w) => [w.day, w.kg]));
   const conv = (v) => (v == null ? null : u === "metric" ? v : v / KG_PER_LB);
@@ -911,10 +1143,19 @@ export function renderMe() {
           ${rates.some((r) => Number(r) === Number(rateVal)) ? "" : `<option value="${rateVal}" selected>${rateVal}</option>`}</select></label>
       <label>Body fat % (optional, improves the resting estimate)<input name="bf" type="number" inputmode="decimal" step="0.5" value="${p.body_fat_pct ?? ""}"></label>
       <h2 style="margin-top:8px">Travel</h2>
-      <label>Where you are now (helps AI estimates)<input name="location" placeholder="e.g. Tokyo, Japan" value="${esc(p.location || "")}"></label>
+      <div class="small muted" style="margin-bottom:6px">Location for AI estimates</div>
+      <div class="seg" id="locmode">${[["gps", "Automatic (GPS)"], ["network", "Automatic (network)"], ["manual", "Typed"]].map(([v, l]) => `<button type="button" data-loc="${v}" class="${placeMode.get() === v ? "on" : ""}">${l}</button>`).join("")}</div>
+      <p class="tiny" style="margin:-4px 0 10px">GPS is most accurate abroad (your phone asks once). Network needs no permission but can show your home country when roaming on mobile data.</p>
+      <label>Home / fallback location<input name="location" placeholder="e.g. Portland, Oregon" value="${esc(p.location || "")}"></label>
       <label class="row" style="color:var(--text-2)"><input type="checkbox" name="overlap" style="width:auto" ${p.step_overlap ? "checked" : ""}> My step count includes steps from walks, stairs and tennis (don't count them twice)</label>
       <button class="btn block" type="submit">Save</button>
     </form>
+
+    <div class="card">
+      <h2>Foods MacTrack has learned</h2>
+      <p class="small muted">When you fix an AI number or type exact calories, MacTrack remembers it and uses it next time.</p>
+      <ul class="list" id="memory"><li><span class="spinner"></span></li></ul>
+    </div>
 
     <div class="card" id="sync">
       <h2>Apple Health steps</h2>
@@ -967,6 +1208,30 @@ export function renderMe() {
     location.hash = "#/login";
   };
   drawSync(view().querySelector("#syncBody"));
+  view().querySelectorAll("[data-loc]").forEach((b) => (b.onclick = () => {
+    placeMode.set(b.dataset.loc);
+    view().querySelectorAll("[data-loc]").forEach((x) => x.classList.toggle("on", x === b));
+    if (b.dataset.loc === "gps") detectPlace().then((pl) => pl && toast(`📍 ${pl.label}`));
+  }));
+  drawMemory(view().querySelector("#memory"));
+}
+
+async function drawMemory(el) {
+  let foods;
+  try {
+    ({ foods } = await api("GET", "/api/memory"));
+  } catch {
+    el.innerHTML = `<li class="empty">Couldn't load right now.</li>`;
+    return;
+  }
+  el.innerHTML = foods.map((f) => `
+    <li><div class="grow"><div class="name">${esc(f.name)}</div><div class="sub">${f.portion ? esc(f.portion) + " · " : ""}P ${Math.round(f.protein)} · C ${Math.round(f.carbs)} · F ${Math.round(f.fat)}${f.ai_kcal != null ? ` · AI said ${k(f.ai_kcal)}` : ""}</div></div>
+    <div class="kc num">${k(f.kcal)}</div><button class="icon-btn" data-forget="${esc(f.key)}" aria-label="Forget">✕</button></li>`).join("")
+    || `<li class="empty">Nothing yet. Fix a number on an estimate and it shows up here.</li>`;
+  el.querySelectorAll("[data-forget]").forEach((b) => (b.onclick = async () => {
+    await api("DELETE", `/api/memory?key=${encodeURIComponent(b.dataset.forget)}`);
+    drawMemory(el);
+  }));
 }
 
 function latestWeight() {
@@ -1114,6 +1379,10 @@ function renderPackagePane(pane) {
       toast(err?.name === "NotAllowedError" ? "Camera access was blocked. Allow it in Settings, or use From photo." : "Couldn't start the camera. Use From photo.");
     }
   };
+  if (state.autoScan) {
+    state.autoScan = false;
+    setTimeout(() => pane.querySelector("#live")?.click(), 0);
+  }
   pane.querySelector("#stopCam").onclick = () => {
     stopScanner();
     pane.querySelector("#cam").hidden = true;

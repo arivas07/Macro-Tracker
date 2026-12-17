@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { bmr, walkMets, dayExpenditure, buildModel, addDays, trendSeries, medalFor } from "../public/js/model.js";
+import { bmr, walkMets, dayExpenditure, buildModel, addDays, trendSeries, medalFor, dayHours, weekRecap, weekStartOf } from "../public/js/model.js";
 
 const profile = { sex: "male", birth_year: 2001, height_cm: 180, start_weight_kg: 80, goal_weight_kg: 76, goal_rate_kg_week: -0.4, step_overlap: 1 };
 
@@ -57,4 +57,43 @@ test("day medals: gold deficit, silver 0-300 surplus, bronze over 300", () => {
   assert.equal(medalFor(300.4), "silver");
   assert.equal(medalFor(301), "bronze");
   assert.equal(medalFor(null), null);
+});
+
+test("travel days: resting burn follows the real length of the day", () => {
+  const tz = [
+    { day: "2026-03-01", first_offset: 540, last_offset: 540 },   // Tokyo
+    { day: "2026-03-02", first_offset: 540, last_offset: -480 },  // fly to Oregon, same date
+    { day: "2026-03-03", first_offset: -480, last_offset: -480 },
+    { day: "2026-03-04", first_offset: -480, last_offset: -300 }, // Oregon -> New York
+  ];
+  assert.equal(dayHours(tz, "2026-03-01"), 24);
+  assert.equal(dayHours(tz, "2026-03-02"), 41);
+  assert.equal(dayHours(tz, "2026-03-03"), 24);
+  assert.equal(dayHours(tz, "2026-03-04"), 21);
+  assert.equal(dayHours([], "2026-03-04"), 24);
+  const normal = dayExpenditure(profile, 80, "2026-03-03", 8000, [], 24);
+  const long = dayExpenditure(profile, 80, "2026-03-02", 8000, [], 41);
+  assert.ok(Math.abs(long.base / normal.base - 41 / 24) < 1e-9);
+  assert.equal(long.walking, normal.walking);
+});
+
+test("weekly recap counts medals and compares expected vs actual weight", () => {
+  const start = weekStartOf("2026-03-04"); // Wednesday -> Sunday Mar 1
+  assert.equal(start, "2026-03-01");
+  const hist = { foods: [], activities: [], steps: [], weights: [], flags: [] };
+  for (let i = -7; i < 7; i++) {
+    const day = addDays(start, i);
+    hist.foods.push({ day, kcal: i === 2 ? 4200 : 2000, protein: 150, carbs: 200, fat: 60, n: 3 });
+    hist.weights.push({ day, kg: 80 - (i + 7) * 0.05 });
+    if (i >= 0 && i % 2 === 0) hist.activities.push({ day, kind: "weights", minutes: 60, intensity: "moderate" });
+  }
+  const m = buildModel(profile, hist, addDays(start, -7), addDays(start, 6));
+  const r = weekRecap(m.days, start);
+  assert.equal(r.loggedDays, 7);
+  assert.equal(r.medals.gold + r.medals.silver + r.medals.bronze, 7);
+  assert.equal(r.medals.bronze, 1);
+  assert.equal(r.workouts, 4);
+  assert.equal(r.workoutMinutes, 240);
+  assert.ok(r.trendKg < 0);
+  assert.ok(Math.abs(r.expectedKg - (r.totalBalance / 7700)) < 1e-9);
 });

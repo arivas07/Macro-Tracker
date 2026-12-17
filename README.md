@@ -30,6 +30,17 @@ your weight is heading.
   burned, and a goal date.
 - **Apple Health**: an iPhone Shortcut posts steps (and optional weight) to
   `POST /api/sync` with a per-user key from the Me tab.
+- **Snap & go**: the Snap button on Today opens the camera; the photo is saved
+  on the phone and estimated and logged in the background, even offline.
+- **Scan**: the Scan button on Today opens the barcode scanner straight away.
+- **Location**: GPS (reverse-geocoded by BigDataCloud's free client API) or the
+  network location from Cloudflare, so estimates fit local portions.
+- **Learns from you**: numbers you fix or type are remembered (`food_memory`)
+  and reused in later estimates; meals can be saved for one-tap logging.
+- **Travel days**: the app records each day's UTC offset, so a day stretched or
+  shortened by time zones gets a resting burn for its real length.
+- **Week strip and recap**: a gold/silver/bronze star per day on Today, and a
+  weekly recap on Trends (medals, average balance, logs vs scale).
 - Works offline for logging; entries sync when you're back online.
 
 ## Stack
@@ -50,7 +61,10 @@ Cloudflare Worker (`src/worker.js`) + static assets (`public/`) + D1
    `wrangler.jsonc`. Optional: add the secret **ANTHROPIC_API_KEY** (Worker →
    Settings → Variables and Secrets → Add → type *Secret*) for sharper
    estimates from Claude.
-3. Open the site, create your account. The first account is the owner; sign-ups
+3. Database tables come from `migrations/`; apply new ones to the remote D1
+   before deploying code that needs them (`npx wrangler d1 migrations apply
+   mactrack-db --remote`, or run the SQL in the dashboard).
+4. Open the site, create your account. The first account is the owner; sign-ups
    then close (set a variable `ALLOW_SIGNUPS=true` to reopen them).
 
 ## Local development

@@ -108,7 +108,9 @@ export function applyStatedKcal(result, parts) {
   for (const p of parts) {
     if (!p.kcal) continue;
     const item = result.items.find((i) => covers(i, p));
-    if (!item || item.kcal === p.kcal) continue;
+    if (!item) continue;
+    item.stated = true;
+    if (item.kcal === p.kcal) continue;
     const scale = item.kcal > 0 ? p.kcal / item.kcal : 0;
     if (scale) {
       item.protein_g = Math.round(item.protein_g * scale);
@@ -137,4 +139,46 @@ function fixRange(result) {
   if (result.kcal_high < total) result.kcal_high = Math.round(total * 1.25);
   if (result.items.length) result.meal_name = result.meal_name || result.items[0].name;
   return result;
+}
+
+// ---------- personal food memory ----------
+
+// Order-free key for a food name: "Scrambled eggs" and "eggs, scrambled" match.
+export function memoryKey(name) {
+  return [...new Set(keywords(name))].sort().join(" ");
+}
+
+// Past corrections worth showing the AI for this description, best first.
+export function relevantMemories(memories, description, limit = 8) {
+  const words = new Set(keywords(description));
+  if (!words.size) return [];
+  return memories
+    .map((m) => {
+      const k = m.key.split(" ").filter(Boolean);
+      const hits = k.filter((w) => words.has(w)).length;
+      return { m, score: hits ? hits / k.length + hits * 0.1 + Math.min(m.uses, 5) * 0.01 : 0 };
+    })
+    .filter((x) => x.score >= 0.5)
+    .sort((a, b) => b.score - a.score)
+    .slice(0, limit)
+    .map((x) => x.m);
+}
+
+// When the AI names a food the person has corrected before, use their numbers.
+// Items whose calories the person typed in this request are left alone.
+export function applyMemories(result, memories, parts = []) {
+  const byKey = new Map(memories.map((m) => [m.key, m]));
+  const used = [];
+  for (const item of result.items) {
+    const m = byKey.get(memoryKey(item.name));
+    if (!m) continue;
+    if (parts.some((p) => p.kcal && p.words.some((w) => m.key.split(" ").includes(w)))) continue;
+    Object.assign(item, {
+      kcal: Math.round(m.kcal), protein_g: Math.round(m.protein), carbs_g: Math.round(m.carbs), fat_g: Math.round(m.fat),
+      portion: m.portion || item.portion, memory: true,
+    });
+    used.push(m);
+  }
+  if (used.length) fixRange(result);
+  return used;
 }
