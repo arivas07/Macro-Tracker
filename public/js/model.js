@@ -254,3 +254,12 @@ export function toKg(value, units) {
 export function fromKg(kg, units) {
   return units === "metric" ? kg : kg / KG_PER_LB;
 }
+
+// Day medal from net calories (eaten minus burned).
+// Gold: deficit. Silver: surplus of 0-300 kcal. Bronze: surplus over 300.
+export function medalFor(net) {
+  if (net == null || !Number.isFinite(net)) return null;
+  const n = Math.round(net);
+  if (n < 0) return "gold";
+  return n <= 300 ? "silver" : "bronze";
+}

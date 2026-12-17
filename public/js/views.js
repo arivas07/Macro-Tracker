@@ -1,6 +1,6 @@
 import { api, auth } from "./api.js";
 import {
-  ACTIVITIES, activityKcal, addDays, buildModel, daysBetween, fmtWeight, fromKg, toKg, targetFor, KG_PER_LB, KCAL_PER_KG,
+  ACTIVITIES, activityKcal, addDays, medalFor, buildModel, daysBetween, fmtWeight, fromKg, toKg, targetFor, KG_PER_LB, KCAL_PER_KG,
 } from "./model.js";
 import { renderChart, shortDate } from "./charts.js";
 
@@ -162,6 +162,7 @@ export async function renderToday() {
       <h1>${dayLabel(d)}</h1>
       <button class="icon-btn" id="next" aria-label="Next day" ${d >= localDay() ? "disabled" : ""}>›</button>
     </div>
+    ${weekStrip(model, d)}
 
     <div class="card hero">
       ${eaten === 0 ? `<div class="big">${k(burn)}</div><div class="label">kcal estimated burn${isToday ? " today" : ""}</div>` : `
@@ -235,6 +236,7 @@ export async function renderToday() {
       <label class="row" style="margin-top:10px;color:var(--text-2)"><input type="checkbox" id="untracked" style="width:auto" ${dayData.untracked ? "checked" : ""}> I didn't log everything this day (leave it out of the maintenance math)</label>
     </div>`;
 
+  wireWeekStrip();
   const go = (n) => { state.day = addDays(d, n); renderToday(); };
   view().querySelector("#prev").onclick = () => go(-1);
   view().querySelector("#next").onclick = () => go(1);
@@ -282,6 +284,95 @@ export async function renderToday() {
     invalidate();
     toast(e.target.checked ? "Left out of the maintenance math" : "Counted again");
   };
+}
+
+// ---------- week strip: a medal per logged day ----------
+// Gold: deficit. Silver: surplus of 0-300 kcal. Bronze: surplus over 300.
+const MEDAL_WORDS = { gold: "deficit", silver: "surplus up to 300", bronze: "surplus over 300" };
+const STAR_PATH = "M12 2.6l2.83 5.73 6.32.92-4.57 4.46 1.08 6.29L12 17.03 6.34 20l1.08-6.29L2.85 9.25l6.32-.92z";
+
+function weekStart(dayStr) {
+  const dow = new Date(dayStr + "T12:00:00").getDay(); // weeks run Sunday to Saturday
+  return addDays(dayStr, -dow);
+}
+
+function dayMedal(row, today) {
+  if (!row || !row.intake || row.expenditure == null) return null;
+  if (row.day !== today && !row.tracked) return null; // flagged "didn't log everything"
+  return medalFor(row.intake - row.expenditure);
+}
+
+function weekStrip(model, selected) {
+  const today = localDay();
+  const byDay = Object.fromEntries(model.days.map((r) => [r.day, r]));
+  const first = model.days.find((r) => r.intake)?.day || today;
+  const lastWeek = weekStart(today);
+  let start = weekStart(first < selected ? first : selected);
+  const oldest = addDays(lastWeek, -7 * 52);
+  if (start < oldest) start = oldest;
+
+  const weeks = [];
+  for (let w = start; w <= lastWeek; w = addDays(w, 7)) {
+    const days = [];
+    let tally = { gold: 0, silver: 0, bronze: 0 };
+    for (let i = 0; i < 7; i++) {
+      const day = addDays(w, i);
+      const medal = day <= today ? dayMedal(byDay[day], today) : null;
+      if (medal && day !== today) tally[medal]++;
+      days.push({ day, medal, future: day > today });
+    }
+    weeks.push({ start: w, days, tally });
+  }
+  const fmt = (dd, o) => new Date(dd + "T12:00:00").toLocaleDateString(undefined, o);
+  const label = (wk) => {
+    const end = addDays(wk.start, 6);
+    const range = `${fmt(wk.start, { month: "short", day: "numeric" })} – ${fmt(end, fmt(wk.start, { month: "short" }) === fmt(end, { month: "short" }) ? { day: "numeric" } : { month: "short", day: "numeric" })}`;
+    const t = ["gold", "silver", "bronze"].filter((m) => wk.tally[m]).map((m) => `<span class="tally ${m}">${star(m, 11)}${wk.tally[m]}</span>`).join("");
+    return `<span>${wk.start === lastWeek ? "This week" : range}</span>${t}`;
+  };
+  return `
+    <div class="weekstrip" id="weekstrip" data-weeks='${JSON.stringify(weeks.map(label))}'>
+      <div class="weeks" id="weeks">
+        ${weeks.map((wk) => `
+          <div class="week" data-start="${wk.start}">
+            ${wk.days.map((x) => `
+              <button class="wd${x.day === selected ? " sel" : ""}${x.day === today ? " today" : ""}" ${x.future ? "disabled" : `data-day="${x.day}"`}
+                aria-label="${fmt(x.day, { weekday: "long", month: "short", day: "numeric" })}${x.medal ? `: ${x.medal} star, ${MEDAL_WORDS[x.medal]}${x.day === today ? " so far" : ""}` : ""}">
+                <span class="dow">${fmt(x.day, { weekday: "narrow" })}</span>
+                ${star(x.medal, 22, x.day === today)}
+                <span class="dn">${Number(x.day.slice(8))}</span>
+              </button>`).join("")}
+          </div>`).join("")}
+      </div>
+      <div class="weeklabel" id="weeklabel"></div>
+    </div>`;
+}
+
+function star(medal, size, live = false) {
+  if (!medal) return `<svg class="star none" width="${size}" height="${size}" viewBox="0 0 24 24" aria-hidden="true"><path d="${STAR_PATH}"/></svg>`;
+  return `<svg class="star ${medal}${live ? " live" : ""}" width="${size}" height="${size}" viewBox="0 0 24 24" aria-hidden="true"><path d="${STAR_PATH}" fill="url(#g-${medal})"/></svg>`;
+}
+
+function wireWeekStrip() {
+  const strip = view().querySelector("#weeks");
+  if (!strip) return;
+  const labels = JSON.parse(view().querySelector("#weekstrip").dataset.weeks);
+  const labelEl = view().querySelector("#weeklabel");
+  const pages = [...strip.children];
+  const sel = strip.querySelector(".wd.sel")?.closest(".week") || pages[pages.length - 1];
+  const show = () => {
+    const i = Math.max(0, Math.min(pages.length - 1, Math.round(strip.scrollLeft / strip.clientWidth)));
+    labelEl.innerHTML = labels[i];
+  };
+  strip.scrollLeft = sel.offsetLeft - strip.offsetLeft;
+  show();
+  let raf;
+  strip.addEventListener("scroll", () => { cancelAnimationFrame(raf); raf = requestAnimationFrame(show); }, { passive: true });
+  strip.querySelectorAll("[data-day]").forEach((b) => (b.onclick = () => {
+    if (b.dataset.day === state.day) return;
+    state.day = b.dataset.day;
+    renderToday();
+  }));
 }
 
 function goalWords(p) {

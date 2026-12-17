@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { bmr, walkMets, dayExpenditure, buildModel, addDays, trendSeries } from "../public/js/model.js";
+import { bmr, walkMets, dayExpenditure, buildModel, addDays, trendSeries, medalFor } from "../public/js/model.js";
 
 const profile = { sex: "male", birth_year: 2001, height_cm: 180, start_weight_kg: 80, goal_weight_kg: 76, goal_rate_kg_week: -0.4, step_overlap: 1 };
 
@@ -47,4 +47,14 @@ test("calibration moves maintenance toward what the scale shows", () => {
   assert.ok(m.prediction.perWeekKg < 0);
   const lastDay = m.days[m.days.length - 1];
   assert.ok(lastDay.expenditure > lastDay.formula);
+});
+
+test("day medals: gold deficit, silver 0-300 surplus, bronze over 300", () => {
+  assert.equal(medalFor(-450), "gold");
+  assert.equal(medalFor(-1), "gold");
+  assert.equal(medalFor(0), "silver");
+  assert.equal(medalFor(300), "silver");
+  assert.equal(medalFor(300.4), "silver");
+  assert.equal(medalFor(301), "bronze");
+  assert.equal(medalFor(null), null);
 });
