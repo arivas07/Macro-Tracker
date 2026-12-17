@@ -1,0 +1,585 @@
+// MacTrack API: accounts, food / activity / steps / weight logs, and
+// Claude-powered macro estimates from photos or descriptions.
+import Anthropic from "@anthropic-ai/sdk";
+
+const ESTIMATE_MODEL = "claude-opus-5-5";
+const ESTIMATES_PER_DAY = 80;
+
+export default {
+  async fetch(request, env) {
+    const url = new URL(request.url);
+    if (!url.pathname.startsWith("/api/")) return env.ASSETS.fetch(request);
+    try {
+      return await route(request, env, url);
+    } catch (err) {
+      if (err instanceof HttpError) return json({ error: err.message }, err.status);
+      console.error(err);
+      return json({ error: "Something went wrong on the server." }, 500);
+    }
+  },
+};
+
+class HttpError extends Error {
+  constructor(status, message) {
+    super(message);
+    this.status = status;
+  }
+}
+
+function json(data, status = 200) {
+  return new Response(JSON.stringify(data), {
+    status,
+    headers: { "content-type": "application/json", "cache-control": "no-store" },
+  });
+}
+
+async function body(request) {
+  try {
+    return await request.json();
+  } catch {
+    throw new HttpError(400, "Expected a JSON body.");
+  }
+}
+
+const DAY_RE = /^\d{4}-\d{2}-\d{2}$/;
+function day(value) {
+  if (typeof value !== "string" || !DAY_RE.test(value)) throw new HttpError(400, "Dates must look like 2026-12-17.");
+  return value;
+}
+function num(value, { min = -Infinity, max = Infinity, required = false, name = "value" } = {}) {
+  if (value === null || value === undefined || value === "") {
+    if (required) throw new HttpError(400, `Missing ${name}.`);
+    return null;
+  }
+  const n = Number(value);
+  if (!Number.isFinite(n) || n < min || n > max) throw new HttpError(400, `${name} is out of range.`);
+  return n;
+}
+function text(value, max = 200) {
+  if (value === null || value === undefined) return null;
+  return String(value).slice(0, max).trim() || null;
+}
+
+// ---------- crypto helpers ----------
+const enc = new TextEncoder();
+function hex(buf) {
+  return [...new Uint8Array(buf)].map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+function randomToken(bytes = 32) {
+  const a = new Uint8Array(bytes);
+  crypto.getRandomValues(a);
+  return hex(a);
+}
+async function sha256(value) {
+  return hex(await crypto.subtle.digest("SHA-256", enc.encode(value)));
+}
+async function hashPassword(password, saltHex) {
+  const key = await crypto.subtle.importKey("raw", enc.encode(password), "PBKDF2", false, ["deriveBits"]);
+  const salt = new Uint8Array(saltHex.match(/../g).map((h) => parseInt(h, 16)));
+  const bits = await crypto.subtle.deriveBits({ name: "PBKDF2", hash: "SHA-256", salt, iterations: 100000 }, key, 256);
+  return hex(bits);
+}
+function safeEqual(a, b) {
+  if (a.length !== b.length) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i++) diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  return diff === 0;
+}
+
+function bearer(request) {
+  const h = request.headers.get("authorization") || "";
+  const m = h.match(/^Bearer\s+(.+)$/i);
+  return m ? m[1].trim() : null;
+}
+
+async function requireUser(request, env) {
+  const token = bearer(request);
+  if (!token) throw new HttpError(401, "Please log in.");
+  const row = await env.DB.prepare("SELECT user_id FROM sessions WHERE token_hash = ?").bind(await sha256(token)).first();
+  if (!row) throw new HttpError(401, "Your session expired. Please log in again.");
+  return row.user_id;
+}
+
+async function newSession(env, userId) {
+  const token = randomToken();
+  await env.DB.prepare("INSERT INTO sessions (token_hash, user_id) VALUES (?, ?)").bind(await sha256(token), userId).run();
+  return token;
+}
+
+// ---------- router ----------
+async function route(request, env, url) {
+  const { pathname } = url;
+  const method = request.method;
+
+  if (pathname === "/api/health") return json({ ok: true, ai: Boolean(env.ANTHROPIC_API_KEY) });
+  if (pathname === "/api/signup" && method === "POST") return signup(request, env);
+  if (pathname === "/api/login" && method === "POST") return login(request, env);
+  if (pathname === "/api/sync" && method === "POST") return healthSync(request, env);
+
+  const userId = await requireUser(request, env);
+
+  if (pathname === "/api/logout" && method === "POST") {
+    await env.DB.prepare("DELETE FROM sessions WHERE token_hash = ?").bind(await sha256(bearer(request))).run();
+    return json({ ok: true });
+  }
+  if (pathname === "/api/me" && method === "GET") return me(env, userId);
+  if (pathname === "/api/profile" && method === "PUT") return saveProfile(request, env, userId);
+  if (pathname === "/api/sync-token" && method === "POST") return rotateSyncToken(env, userId);
+  if (pathname === "/api/history" && method === "GET") return history(env, userId, url);
+  if (pathname === "/api/day" && method === "GET") return getDay(env, userId, day(url.searchParams.get("date")));
+  if (pathname === "/api/recent-foods" && method === "GET") return recentFoods(env, userId);
+  if (pathname === "/api/estimate" && method === "POST") return estimate(request, env, userId);
+
+  if (pathname === "/api/foods" && method === "POST") return addFood(request, env, userId);
+  if (pathname === "/api/activities" && method === "POST") return addActivity(request, env, userId);
+  if (pathname === "/api/steps" && method === "PUT") return putSteps(request, env, userId);
+  if (pathname === "/api/weights" && method === "PUT") return putWeight(request, env, userId);
+  if (pathname === "/api/day-flag" && method === "PUT") return putDayFlag(request, env, userId);
+
+  let m;
+  if ((m = pathname.match(/^\/api\/foods\/(\d+)$/))) {
+    if (method === "DELETE") return del(env, "foods", m[1], userId);
+    if (method === "PUT") return updateFood(request, env, userId, m[1]);
+  }
+  if ((m = pathname.match(/^\/api\/activities\/(\d+)$/)) && method === "DELETE") return del(env, "activities", m[1], userId);
+  if ((m = pathname.match(/^\/api\/weights\/(\d{4}-\d{2}-\d{2})$/)) && method === "DELETE") {
+    await env.DB.prepare("DELETE FROM weights WHERE user_id = ? AND day = ?").bind(userId, m[1]).run();
+    return json({ ok: true });
+  }
+  if ((m = pathname.match(/^\/api\/steps\/(\d{4}-\d{2}-\d{2})$/)) && method === "DELETE") {
+    await env.DB.prepare("DELETE FROM steps WHERE user_id = ? AND day = ?").bind(userId, m[1]).run();
+    return json({ ok: true });
+  }
+  throw new HttpError(404, "Not found.");
+}
+
+// ---------- accounts ----------
+async function signup(request, env) {
+  const b = await body(request);
+  const username = text(b.username, 40);
+  const password = String(b.password || "");
+  if (!username || !/^[A-Za-z0-9_.-]{3,40}$/.test(username)) throw new HttpError(400, "Pick a username: 3+ letters, numbers, . _ or -.");
+  if (password.length < 8) throw new HttpError(400, "Use a password with at least 8 characters.");
+  const count = await env.DB.prepare("SELECT COUNT(*) AS n FROM users").first();
+  if (count.n > 0 && env.ALLOW_SIGNUPS !== "true") {
+    throw new HttpError(403, "This MacTrack is private. Sign-ups are closed.");
+  }
+  const salt = randomToken(16);
+  const passHash = await hashPassword(password, salt);
+  let res;
+  try {
+    res = await env.DB.prepare("INSERT INTO users (username, pass_hash, pass_salt) VALUES (?, ?, ?)").bind(username, passHash, salt).run();
+  } catch {
+    throw new HttpError(409, "That username is taken.");
+  }
+  const userId = res.meta.last_row_id;
+  await env.DB.prepare("INSERT INTO profiles (user_id) VALUES (?)").bind(userId).run();
+  return json({ token: await newSession(env, userId) });
+}
+
+async function login(request, env) {
+  const b = await body(request);
+  const user = await env.DB.prepare("SELECT id, pass_hash, pass_salt FROM users WHERE username = ?").bind(String(b.username || "")).first();
+  const wrong = new HttpError(401, "Wrong username or password.");
+  if (!user) throw wrong;
+  const hash = await hashPassword(String(b.password || ""), user.pass_salt);
+  if (!safeEqual(hash, user.pass_hash)) throw wrong;
+  return json({ token: await newSession(env, user.id) });
+}
+
+async function me(env, userId) {
+  const user = await env.DB.prepare("SELECT username, sync_token_hash FROM users WHERE id = ?").bind(userId).first();
+  const profile = await env.DB.prepare("SELECT * FROM profiles WHERE user_id = ?").bind(userId).first();
+  return json({
+    username: user.username,
+    hasSyncToken: Boolean(user.sync_token_hash),
+    ai: Boolean(env.ANTHROPIC_API_KEY),
+    profile,
+  });
+}
+
+async function saveProfile(request, env, userId) {
+  const b = await body(request);
+  const sex = b.sex === "female" ? "female" : "male";
+  const units = b.units === "metric" ? "metric" : "imperial";
+  await env.DB.prepare(
+    `UPDATE profiles SET sex = ?, birth_year = ?, height_cm = ?, start_weight_kg = ?, goal_weight_kg = ?,
+       goal_rate_kg_week = ?, body_fat_pct = ?, units = ?, location = ?, step_overlap = ?, updated_at = datetime('now')
+     WHERE user_id = ?`
+  )
+    .bind(
+      sex,
+      num(b.birth_year, { min: 1900, max: 2025, name: "birth year" }),
+      num(b.height_cm, { min: 100, max: 250, name: "height" }),
+      num(b.start_weight_kg, { min: 30, max: 300, name: "weight" }),
+      num(b.goal_weight_kg, { min: 30, max: 300, name: "goal weight" }),
+      num(b.goal_rate_kg_week, { min: -1.5, max: 1.5, name: "goal rate" }) ?? 0,
+      num(b.body_fat_pct, { min: 3, max: 60, name: "body fat" }),
+      units,
+      text(b.location, 80),
+      b.step_overlap === false ? 0 : 1,
+      userId
+    )
+    .run();
+  return me(env, userId);
+}
+
+async function rotateSyncToken(env, userId) {
+  const token = "mt_" + randomToken(24);
+  await env.DB.prepare("UPDATE users SET sync_token_hash = ? WHERE id = ?").bind(await sha256(token), userId).run();
+  return json({ token });
+}
+
+// ---------- Apple Health sync (iPhone Shortcut) ----------
+// POST /api/sync  Authorization: Bearer mt_...
+// { "date": "2026-12-17", "steps": 12345, "weight": 81.2, "weight_unit": "kg" }
+async function healthSync(request, env) {
+  const token = bearer(request);
+  if (!token) throw new HttpError(401, "Missing sync token.");
+  const user = await env.DB.prepare("SELECT id FROM users WHERE sync_token_hash = ?").bind(await sha256(token)).first();
+  if (!user) throw new HttpError(401, "Unknown sync token. Make a new one in MacTrack settings.");
+  const b = await body(request);
+  const d = normalizeShortcutDate(b.date);
+  const saved = { date: d };
+  const steps = parseShortcutNumber(b.steps);
+  if (steps !== null) {
+    if (steps < 0 || steps > 150000) throw new HttpError(400, "Step count is out of range.");
+    await upsertSteps(env, user.id, d, Math.round(steps), "health");
+    saved.steps = Math.round(steps);
+  }
+  let weight = parseShortcutNumber(b.weight);
+  if (weight !== null && weight > 0) {
+    const unit = String(b.weight_unit || "kg").toLowerCase();
+    if (unit.startsWith("lb")) weight = weight * 0.45359237;
+    if (weight < 30 || weight > 300) throw new HttpError(400, "Weight is out of range.");
+    await upsertWeight(env, user.id, d, weight, "health");
+    saved.weight_kg = Math.round(weight * 10) / 10;
+  }
+  return json({ ok: true, saved });
+}
+
+// Shortcuts sends numbers as strings like "12,345" or sums of samples.
+function parseShortcutNumber(v) {
+  if (v === null || v === undefined || v === "") return null;
+  if (typeof v === "number") return Number.isFinite(v) ? v : null;
+  const n = Number(String(v).replace(/[^0-9.\-]/g, ""));
+  return Number.isFinite(n) ? n : null;
+}
+function normalizeShortcutDate(v) {
+  if (typeof v === "string") {
+    const iso = v.match(/(\d{4})-(\d{2})-(\d{2})/);
+    if (iso) return `${iso[1]}-${iso[2]}-${iso[3]}`;
+    const parsed = new Date(v);
+    if (!Number.isNaN(parsed.getTime())) return parsed.toISOString().slice(0, 10);
+  }
+  throw new HttpError(400, "Send the date as yyyy-MM-dd.");
+}
+
+// ---------- logs ----------
+async function getDay(env, userId, d) {
+  const [foods, acts, steps, weight, flag] = await Promise.all([
+    env.DB.prepare("SELECT * FROM foods WHERE user_id = ? AND day = ? ORDER BY id").bind(userId, d).all(),
+    env.DB.prepare("SELECT * FROM activities WHERE user_id = ? AND day = ? ORDER BY id").bind(userId, d).all(),
+    env.DB.prepare("SELECT steps, source FROM steps WHERE user_id = ? AND day = ?").bind(userId, d).first(),
+    env.DB.prepare("SELECT kg, source FROM weights WHERE user_id = ? AND day = ?").bind(userId, d).first(),
+    env.DB.prepare("SELECT untracked FROM day_flags WHERE user_id = ? AND day = ?").bind(userId, d).first(),
+  ]);
+  return json({ date: d, foods: foods.results, activities: acts.results, steps, weight, untracked: Boolean(flag?.untracked) });
+}
+
+// Everything the trends / maintenance model needs, one row per logged day.
+async function history(env, userId, url) {
+  const from = day(url.searchParams.get("from"));
+  const to = day(url.searchParams.get("to"));
+  const q = (sql) => env.DB.prepare(sql).bind(userId, from, to).all();
+  const [foods, acts, steps, weights, flags] = await Promise.all([
+    q(`SELECT day, SUM(kcal) AS kcal, SUM(protein) AS protein, SUM(carbs) AS carbs, SUM(fat) AS fat, COUNT(*) AS n
+       FROM foods WHERE user_id = ? AND day BETWEEN ? AND ? GROUP BY day`),
+    q("SELECT day, kind, minutes, intensity, speed, incline, kcal_override FROM activities WHERE user_id = ? AND day BETWEEN ? AND ?"),
+    q("SELECT day, steps FROM steps WHERE user_id = ? AND day BETWEEN ? AND ?"),
+    q("SELECT day, kg FROM weights WHERE user_id = ? AND day BETWEEN ? AND ? ORDER BY day"),
+    q("SELECT day, untracked FROM day_flags WHERE user_id = ? AND day BETWEEN ? AND ?"),
+  ]);
+  return json({
+    foods: foods.results,
+    activities: acts.results,
+    steps: steps.results,
+    weights: weights.results,
+    flags: flags.results,
+  });
+}
+
+async function recentFoods(env, userId) {
+  const rows = await env.DB.prepare(
+    `SELECT name, detail, kcal, protein, carbs, fat, MAX(id) AS last_id, COUNT(*) AS times
+     FROM foods WHERE user_id = ? GROUP BY lower(name), round(kcal) ORDER BY last_id DESC LIMIT 30`
+  )
+    .bind(userId)
+    .all();
+  return json({ foods: rows.results });
+}
+
+function foodFields(b) {
+  return {
+    day: day(b.day),
+    meal: ["breakfast", "lunch", "dinner", "snack", "drink", "meal"].includes(b.meal) ? b.meal : "meal",
+    name: text(b.name, 120) || "Food",
+    detail: text(b.detail, 400),
+    kcal: num(b.kcal, { min: 0, max: 10000, required: true, name: "calories" }),
+    protein: num(b.protein, { min: 0, max: 1000, name: "protein" }) ?? 0,
+    carbs: num(b.carbs, { min: 0, max: 2000, name: "carbs" }) ?? 0,
+    fat: num(b.fat, { min: 0, max: 1000, name: "fat" }) ?? 0,
+    source: ["manual", "photo", "describe", "recent"].includes(b.source) ? b.source : "manual",
+    confidence: ["low", "medium", "high"].includes(b.confidence) ? b.confidence : null,
+  };
+}
+
+async function addFood(request, env, userId) {
+  const b = await body(request);
+  const items = Array.isArray(b.items) ? b.items : [b];
+  if (items.length === 0 || items.length > 30) throw new HttpError(400, "Send between 1 and 30 foods.");
+  const rows = items.map(foodFields);
+  await env.DB.batch(
+    rows.map((f) =>
+      env.DB.prepare(
+        "INSERT INTO foods (user_id, day, meal, name, detail, kcal, protein, carbs, fat, source, confidence) VALUES (?,?,?,?,?,?,?,?,?,?,?)"
+      ).bind(userId, f.day, f.meal, f.name, f.detail, f.kcal, f.protein, f.carbs, f.fat, f.source, f.confidence)
+    )
+  );
+  return json({ ok: true, added: rows.length });
+}
+
+async function updateFood(request, env, userId, id) {
+  const f = foodFields(await body(request));
+  await env.DB.prepare(
+    "UPDATE foods SET day = ?, meal = ?, name = ?, detail = ?, kcal = ?, protein = ?, carbs = ?, fat = ? WHERE id = ? AND user_id = ?"
+  )
+    .bind(f.day, f.meal, f.name, f.detail, f.kcal, f.protein, f.carbs, f.fat, id, userId)
+    .run();
+  return json({ ok: true });
+}
+
+const KINDS = ["weights", "incline_walk", "stairmaster", "tennis_match", "tennis_training", "run", "bike", "swim", "hike", "sport", "other"];
+
+async function addActivity(request, env, userId) {
+  const b = await body(request);
+  if (!KINDS.includes(b.kind)) throw new HttpError(400, "Unknown activity.");
+  await env.DB.prepare(
+    "INSERT INTO activities (user_id, day, kind, minutes, intensity, speed, incline, kcal_override, note) VALUES (?,?,?,?,?,?,?,?,?)"
+  )
+    .bind(
+      userId,
+      day(b.day),
+      b.kind,
+      num(b.minutes, { min: 1, max: 600, required: true, name: "minutes" }),
+      ["light", "moderate", "hard"].includes(b.intensity) ? b.intensity : "moderate",
+      num(b.speed, { min: 0.5, max: 25, name: "speed" }),
+      num(b.incline, { min: 0, max: 40, name: "incline" }),
+      num(b.kcal_override, { min: 0, max: 5000, name: "calories" }),
+      text(b.note, 200)
+    )
+    .run();
+  return json({ ok: true });
+}
+
+async function upsertSteps(env, userId, d, steps, source) {
+  await env.DB.prepare(
+    `INSERT INTO steps (user_id, day, steps, source) VALUES (?, ?, ?, ?)
+     ON CONFLICT (user_id, day) DO UPDATE SET steps = excluded.steps, source = excluded.source, updated_at = datetime('now')`
+  )
+    .bind(userId, d, steps, source)
+    .run();
+}
+async function upsertWeight(env, userId, d, kg, source) {
+  await env.DB.prepare(
+    `INSERT INTO weights (user_id, day, kg, source) VALUES (?, ?, ?, ?)
+     ON CONFLICT (user_id, day) DO UPDATE SET kg = excluded.kg, source = excluded.source, updated_at = datetime('now')`
+  )
+    .bind(userId, d, kg, source)
+    .run();
+}
+
+async function putSteps(request, env, userId) {
+  const b = await body(request);
+  await upsertSteps(env, userId, day(b.day), Math.round(num(b.steps, { min: 0, max: 150000, required: true, name: "steps" })), "manual");
+  return json({ ok: true });
+}
+async function putWeight(request, env, userId) {
+  const b = await body(request);
+  await upsertWeight(env, userId, day(b.day), num(b.kg, { min: 30, max: 300, required: true, name: "weight" }), "manual");
+  return json({ ok: true });
+}
+async function putDayFlag(request, env, userId) {
+  const b = await body(request);
+  await env.DB.prepare(
+    `INSERT INTO day_flags (user_id, day, untracked) VALUES (?, ?, ?)
+     ON CONFLICT (user_id, day) DO UPDATE SET untracked = excluded.untracked`
+  )
+    .bind(userId, day(b.day), b.untracked ? 1 : 0)
+    .run();
+  return json({ ok: true });
+}
+
+async function del(env, table, id, userId) {
+  await env.DB.prepare(`DELETE FROM ${table} WHERE id = ? AND user_id = ?`).bind(id, userId).run();
+  return json({ ok: true });
+}
+
+// ---------- Claude estimates ----------
+const ESTIMATE_SCHEMA = {
+  type: "object",
+  additionalProperties: false,
+  required: ["status", "questions", "meal_name", "items", "confidence", "kcal_low", "kcal_high", "notes"],
+  properties: {
+    status: { type: "string", enum: ["need_info", "estimate"] },
+    questions: {
+      type: "array",
+      items: {
+        type: "object",
+        additionalProperties: false,
+        required: ["question", "options"],
+        properties: {
+          question: { type: "string" },
+          options: { type: "array", items: { type: "string" } },
+        },
+      },
+    },
+    meal_name: { type: "string" },
+    items: {
+      type: "array",
+      items: {
+        type: "object",
+        additionalProperties: false,
+        required: ["name", "portion", "kcal", "protein_g", "carbs_g", "fat_g"],
+        properties: {
+          name: { type: "string" },
+          portion: { type: "string" },
+          kcal: { type: "number" },
+          protein_g: { type: "number" },
+          carbs_g: { type: "number" },
+          fat_g: { type: "number" },
+        },
+      },
+    },
+    confidence: { type: "string", enum: ["low", "medium", "high"] },
+    kcal_low: { type: "number" },
+    kcal_high: { type: "number" },
+    notes: { type: "string" },
+  },
+};
+
+const ESTIMATE_SYSTEM = `You estimate the calories and macronutrients of food for a calorie-tracking app used by someone who travels a lot and eats out, so exact numbers are rarely available. You receive a photo, a description, or both, plus answers to any questions you asked earlier.
+
+How to estimate:
+- Identify each component of the meal and estimate its portion from visual cues (plate and utensil size, hands, packaging) or from the description. Use typical restaurant portions for the country or cuisine named when no size is given; restaurant food usually carries more oil and butter than home cooking, so account for cooking fats and sauces.
+- If a packaged product with a nutrition label is visible, use the label.
+- Give one line item per distinct component, with a short human portion such as "1 cup rice (~200 g)". kcal should agree with the macros (4/4/9 kcal per gram).
+- kcal_low and kcal_high bound the realistic range for the whole meal. confidence reflects how wide that range is.
+- notes: one or two short sentences on the biggest assumptions, written to the user.
+
+When to ask instead of estimating:
+- Set status "need_info" only when an answer would move the total by roughly 20% or more (unknown portion size, fried vs grilled, whether a drink had sugar or alcohol, hidden sauces, how much of a shared dish they ate). Ask at most 3 short questions, each with 2-5 tappable answer options. Still fill in items and the range with your best current guess.
+- Never ask about things that barely change the number, and never ask again about something already answered.
+- If the request says a best guess is required now, set status "estimate".
+- When status is "estimate", questions is an empty array.
+
+If the photo or text is not food or drink, return status "estimate" with no items and explain in notes.`;
+
+async function estimate(request, env, userId) {
+  if (!env.ANTHROPIC_API_KEY) {
+    throw new HttpError(503, "AI estimates are not set up yet: add the ANTHROPIC_API_KEY secret in Cloudflare.");
+  }
+  const b = await body(request);
+  const description = text(b.description, 2000);
+  const image = typeof b.image === "string" ? b.image : null;
+  const answers = Array.isArray(b.answers) ? b.answers.slice(0, 12) : [];
+  if (!description && !image) throw new HttpError(400, "Add a photo or a description.");
+
+  let media = null;
+  let data = null;
+  if (image) {
+    const m = image.match(/^data:(image\/(?:jpeg|png|webp|gif));base64,([A-Za-z0-9+/=]+)$/);
+    if (!m) throw new HttpError(400, "That photo format is not supported.");
+    if (m[2].length > 6_000_000) throw new HttpError(413, "That photo is too large.");
+    media = m[1];
+    data = m[2];
+  }
+
+  const today = new Date().toISOString().slice(0, 10);
+  const usage = await env.DB.prepare(
+    `INSERT INTO estimate_usage (user_id, day, count) VALUES (?, ?, 1)
+     ON CONFLICT (user_id, day) DO UPDATE SET count = count + 1 RETURNING count`
+  )
+    .bind(userId, today)
+    .first();
+  if (usage.count > ESTIMATES_PER_DAY) throw new HttpError(429, "You hit today's estimate limit. Enter this one by hand.");
+
+  const profile = await env.DB.prepare("SELECT location FROM profiles WHERE user_id = ?").bind(userId).first();
+  const location = text(b.location, 80) || profile?.location;
+  const round = answers.length ? Math.max(...answers.map((a) => Number(a.round) || 1)) : 0;
+  const forceEstimate = Boolean(b.force) || round >= 2;
+
+  const lines = [];
+  if (location) lines.push(`Where they are eating: ${location}.`);
+  if (b.meal) lines.push(`Meal: ${text(b.meal, 20)}.`);
+  lines.push(description ? `Their description: ${description}` : "No description; estimate from the photo.");
+  if (answers.length) {
+    lines.push("Answers to your earlier questions:");
+    for (const a of answers) lines.push(`- ${text(a.question, 300)} -> ${text(a.answer, 300) || "(skipped)"}`);
+  }
+  if (forceEstimate) lines.push("A best guess is required now: set status to \"estimate\" and ask nothing further.");
+
+  const content = [];
+  if (data) content.push({ type: "image", source: { type: "base64", media_type: media, data } });
+  content.push({ type: "text", text: lines.join("\n") });
+
+  const client = new Anthropic({ apiKey: env.ANTHROPIC_API_KEY, baseURL: env.ANTHROPIC_BASE_URL || undefined });
+  let response;
+  try {
+    response = await client.beta.messages.create({
+      model: ESTIMATE_MODEL,
+      max_tokens: 16000,
+      betas: ["server-side-fallback-2026-07-01"],
+      fallbacks: "default",
+      thinking: { type: "adaptive" },
+      output_config: { effort: "medium", format: { type: "json_schema", schema: ESTIMATE_SCHEMA } },
+      system: ESTIMATE_SYSTEM,
+      messages: [{ role: "user", content }],
+    });
+  } catch (err) {
+    if (err instanceof Anthropic.AuthenticationError) throw new HttpError(502, "The Anthropic API key was rejected. Check the ANTHROPIC_API_KEY secret.");
+    if (err instanceof Anthropic.RateLimitError) throw new HttpError(429, "The AI is busy right now. Try again in a minute.");
+    if (err instanceof Anthropic.BadRequestError) {
+      console.error("estimate bad request", err.message);
+      throw new HttpError(400, "The AI could not read that request. Try a smaller photo or shorter text.");
+    }
+    if (err instanceof Anthropic.APIError) {
+      console.error("estimate api error", err.status, err.message);
+      throw new HttpError(502, "The AI service had a problem. Try again.");
+    }
+    throw err;
+  }
+
+  if (response.stop_reason === "refusal") throw new HttpError(422, "The AI declined this one. Enter it by hand.");
+  if (response.stop_reason === "max_tokens") throw new HttpError(502, "The estimate was cut off. Try again.");
+  const textBlock = response.content.find((c) => c.type === "text");
+  let result;
+  try {
+    result = JSON.parse(textBlock?.text || "");
+  } catch {
+    throw new HttpError(502, "The AI answer could not be read. Try again.");
+  }
+  if (forceEstimate) {
+    result.status = "estimate";
+    result.questions = [];
+  }
+  result.items = (result.items || []).map((i) => ({
+    ...i,
+    kcal: Math.max(0, Math.round(i.kcal)),
+    protein_g: Math.max(0, Math.round(i.protein_g)),
+    carbs_g: Math.max(0, Math.round(i.carbs_g)),
+    fat_g: Math.max(0, Math.round(i.fat_g)),
+  }));
+  result.round = round + 1;
+  return json(result);
+}
