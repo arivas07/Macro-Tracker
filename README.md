@@ -35,7 +35,12 @@ Cloudflare Worker (`src/worker.js`) + static assets (`public/`) + D1
 ## Setup
 
 1. Cloudflare → Workers & Pages → the `mactrack` Worker is deployed from this
-   repo by Workers Builds on every push to `main`.
+   repo by Workers Builds on every push to `main`. Build settings: branch
+   `main`, root directory empty (repo root), build command empty, deploy
+   command `npx wrangler deploy`. If a build log says "Could not detect a
+   directory containing static files", it built a commit without
+   `wrangler.jsonc` (such as the first README-only commit) or the root
+   directory points somewhere else.
 2. Add the secret **ANTHROPIC_API_KEY** (Worker → Settings → Variables and
    Secrets → Add → type *Secret*). Without it, everything but AI estimates works.
 3. Open the site, create your account. The first account is the owner; sign-ups
