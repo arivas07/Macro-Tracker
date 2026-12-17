@@ -102,3 +102,46 @@ test("/api/me reports the free engine", async () => {
   assert.equal(me.ai, true);
   assert.equal(me.aiEngine, "free");
 });
+
+test("every food in a description is counted, and stated calories are kept", async () => {
+  const description = "i ate a english muffin for 130 calories, a large scoop of cafeteria eggs, 1.5 pieces of bacon, and a cup of fajitas with patatos";
+  const perPart = {
+    eggs: { name: "Scrambled eggs", portion: "large scoop (~150 g)", kcal: 240, protein_g: 16, carbs_g: 2, fat_g: 18 },
+    bacon: { name: "Bacon", portion: "1.5 slices", kcal: 65, protein_g: 5, carbs_g: 0, fat_g: 5 },
+    fajitas: { name: "Chicken fajitas with potatoes", portion: "1 cup", kcal: 300, protein_g: 20, carbs_g: 25, fat_g: 13 },
+  };
+  const prompts = [];
+  let system;
+  const env = {
+    DB: fakeDb(),
+    AI: {
+      run: async (m, input) => {
+        const p = input.messages[1].content;
+        prompts.push(p);
+        system ??= input.messages[0].content;
+        // First call mimics the bug: only the muffin, with the wrong calories.
+        if (prompts.length === 1) return { response: { status: "estimate", items: [{ name: "English muffin", portion: "1 muffin", kcal: 150, protein_g: 5, carbs_g: 28, fat_g: 1 }], kcal_low: 104, kcal_high: 420, confidence: "medium", notes: "" } };
+        const key = Object.keys(perPart).find((k) => p.includes(`food, as a single line item: `) && p.split("line item: ")[1].includes(k.slice(0, 4)));
+        return { response: { status: "estimate", items: [perPart[key]], kcal_low: perPart[key].kcal * 0.8, kcal_high: perPart[key].kcal * 1.3 } };
+      },
+    },
+  };
+  const res = await worker.fetch(req("/api/estimate", { description, meal: "lunch" }), env);
+  const out = await res.json();
+  assert.equal(res.status, 200, JSON.stringify(out));
+  assert.equal(prompts.length, 4, "one follow-up per skipped food");
+  assert.deepEqual(out.items.map((i) => i.name), ["English muffin", "Scrambled eggs", "Bacon", "Chicken fajitas with potatoes"]);
+  assert.equal(out.items[0].kcal, 130, "the muffin keeps the 130 the user typed");
+  const total = out.items.reduce((s, i) => s + i.kcal, 0);
+  assert.equal(total, 130 + 240 + 65 + 300);
+  assert.ok(out.kcal_low <= total && out.kcal_high >= total);
+  assert.match(system, /never one/);
+});
+
+test("nothing extra is called when the model lists every food", async () => {
+  let calls = 0;
+  const env = { DB: fakeDb(), AI: { run: async () => { calls++; return { response: { status: "estimate", items: [{ name: "Mac and cheese", kcal: 600 }, { name: "Coke", kcal: 140 }] } }; } } };
+  const out = await (await worker.fetch(req("/api/estimate", { description: "mac and cheese and a coke" }), env)).json();
+  assert.equal(calls, 1);
+  assert.equal(out.items.length, 2);
+});

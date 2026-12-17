@@ -50,3 +50,91 @@ export function normalizeEstimate(r) {
     notes: String(r?.notes || "").slice(0, 400),
   };
 }
+
+// ---------- making sure every food in a description gets counted ----------
+
+const STOP = new Set(
+  ("a an the of and with some my our i we ate had have has got get drank eat eating just also then plus " +
+   "large small medium big little huge tiny regular extra scoop scoops cup cups piece pieces slice slices " +
+   "bowl bowls plate plates side sides serving servings portion portions half quarter few couple about around " +
+   "roughly maybe like for at from in on to was were it its calorie calories kcal kcals cal cals " +
+   "g gram grams oz ounce ounces ml lb lbs glass glasses can cans bottle bottles pack packet handful " +
+   "one two three four five six seven eight nine ten breakfast lunch dinner snack meal").split(" ")
+);
+
+const stem = (w) => w.replace(/ies$/, "y").replace(/(?<=[a-z]{3})(es|s)$/, "");
+
+export function keywords(s) {
+  return (String(s || "").toLowerCase().match(/[a-zà-ÿ]+/g) || [])
+    .filter((w) => w.length > 2 && !STOP.has(w))
+    .map(stem);
+}
+
+// "english muffin for 130 calories" -> 130
+export function statedKcal(s) {
+  const m = String(s || "").match(/(\d{2,4}(?:\.\d+)?)\s*(?:k?cals?|kcals?|calories|calorie)\b/i);
+  return m ? Math.round(Number(m[1])) : null;
+}
+
+// Split "an english muffin, 2 eggs, bacon and a coke" into its foods.
+// "and" only splits when what follows starts like a new food ("and a coke",
+// "and 2 eggs"), so "mac and cheese" or "fish and chips" stay whole.
+const NEW_FOOD = "(?:a|an|some|one|two|three|four|five|half|\\d[\\d./]*)\\b";
+export function splitDescription(desc) {
+  const cleaned = String(desc || "")
+    .replace(/\b(?:i|we)\s+(?:just\s+|also\s+)?(?:ate|had|have had|got|drank|eaten)\b/gi, " ")
+    .replace(/\bfor (?:breakfast|lunch|dinner|a snack)\b/gi, " ");
+  const parts = cleaned
+    .split(/\s*(?:[,;\n+&]|\bplus\b|\band then\b|\balso\b)\s*/i)
+    .flatMap((p) => p.split(new RegExp(`\\s+and\\s+(?=${NEW_FOOD})`, "i")))
+    .map((p) => p.replace(/^\s*(?:and|then|with)\s+/i, "").trim())
+    .filter((p) => keywords(p).length);
+  return parts.slice(0, 10).map((text) => ({ text, kcal: statedKcal(text), words: keywords(text) }));
+}
+
+const itemWords = (i) => new Set(keywords(`${i.name} ${i.portion}`));
+const covers = (item, part) => {
+  const w = itemWords(item);
+  return part.words.some((x) => w.has(x));
+};
+
+// Which described foods have no matching line item.
+export function missingParts(parts, items) {
+  return parts.filter((p) => !items.some((i) => covers(i, p)));
+}
+
+// Use a calorie number the person typed for an item exactly, scaling macros to match.
+export function applyStatedKcal(result, parts) {
+  for (const p of parts) {
+    if (!p.kcal) continue;
+    const item = result.items.find((i) => covers(i, p));
+    if (!item || item.kcal === p.kcal) continue;
+    const scale = item.kcal > 0 ? p.kcal / item.kcal : 0;
+    if (scale) {
+      item.protein_g = Math.round(item.protein_g * scale);
+      item.carbs_g = Math.round(item.carbs_g * scale);
+      item.fat_g = Math.round(item.fat_g * scale);
+    }
+    item.kcal = p.kcal;
+  }
+  return fixRange(result);
+}
+
+// Add line items for foods the first answer skipped, widening the range to match.
+export function mergeItems(result, extras) {
+  for (const e of extras) {
+    if (!e?.items?.length) continue;
+    result.items.push(...e.items);
+    result.kcal_low += e.kcal_low;
+    result.kcal_high += e.kcal_high;
+  }
+  return fixRange(result);
+}
+
+function fixRange(result) {
+  const total = result.items.reduce((s, i) => s + i.kcal, 0);
+  if (result.kcal_low > total) result.kcal_low = Math.round(total * 0.8);
+  if (result.kcal_high < total) result.kcal_high = Math.round(total * 1.25);
+  if (result.items.length) result.meal_name = result.meal_name || result.items[0].name;
+  return result;
+}

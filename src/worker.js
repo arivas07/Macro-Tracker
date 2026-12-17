@@ -1,7 +1,7 @@
 // MacTrack API: accounts, food / activity / steps / weight logs, and
 // Claude-powered macro estimates from photos or descriptions.
 import Anthropic from "@anthropic-ai/sdk";
-import { normalizeEstimate, parseLooseJson } from "./normalize.js";
+import { normalizeEstimate, parseLooseJson, splitDescription, missingParts, applyStatedKcal, mergeItems } from "./normalize.js";
 
 const ESTIMATE_MODEL = "claude-opus-5-5";
 const ESTIMATES_PER_DAY = { claude: 80, free: 40 }; // free stays inside Workers AI's daily allowance
@@ -479,6 +479,8 @@ How to estimate:
 - Identify each component of the meal and estimate its portion from visual cues (plate and utensil size, hands, packaging) or from the description. Use typical restaurant portions for the country or cuisine named when no size is given; restaurant food usually carries more oil and butter than home cooking, so account for cooking fats and sauces.
 - If a packaged product with a nutrition label is visible, use the label.
 - Give one line item per distinct component, with a short human portion such as "1 cup rice (~200 g)". kcal should agree with the macros (4/4/9 kcal per gram).
+- Every food or drink the person mentions gets its own line item. "A muffin, eggs, bacon and fajitas" is four items, never one.
+- If the person states the calories for one item ("a muffin for 130 calories"), use exactly that number for that item only, and still estimate everything else. A stated number never stands for the whole meal.
 - kcal_low and kcal_high bound the realistic range for the whole meal. confidence reflects how wide that range is.
 - notes: one or two short sentences on the biggest assumptions, written to the user.
 
@@ -545,6 +547,41 @@ async function estimate(request, env, userId) {
     ? await claudeEstimate(env, media, data, lines.join("\n"))
     : await freeEstimate(env, image, lines.join("\n"));
   const result = normalizeEstimate(raw);
+
+  // Smaller models sometimes list only the first food. Check the answer against
+  // what was typed, estimate anything skipped, and keep calories the person gave.
+  const parts = splitDescription(description);
+  if (parts.length > 1 && (forceEstimate || result.status === "estimate")) {
+    const missing = missingParts(parts, result.items);
+    if (missing.length) {
+      const counted = result.items.map((i) => `${i.name} (${i.portion})`).join("; ") || "nothing yet";
+      const extras = await Promise.all(missing.map(async (p) => {
+        const prompt = [
+          location ? `Where they are eating: ${location}.` : "",
+          `This is one part of a meal. Already counted: ${counted}.`,
+          `Estimate only this food, as a single line item: ${p.text}`,
+          "If it is clearly already one of the counted items, return no items.",
+          "A best guess is required now: set status to \"estimate\" and ask nothing.",
+        ].filter(Boolean).join("\n");
+        try {
+          const r = engine === "claude" ? await claudeEstimate(env, null, null, prompt) : await freeEstimate(env, null, prompt);
+          const n = normalizeEstimate(r);
+          n.items = n.items.slice(0, 2);
+          return n;
+        } catch (err) {
+          console.error("part estimate failed", p.text, err?.message);
+          return null;
+        }
+      }));
+      mergeItems(result, extras);
+      const stillMissing = missingParts(parts, result.items);
+      if (stillMissing.length) {
+        result.notes = `${result.notes} Couldn't estimate: ${stillMissing.map((p) => p.text).join(", ")}. Add ${stillMissing.length > 1 ? "them" : "it"} with Manual.`.trim();
+      }
+    }
+  }
+  if (parts.some((p) => p.kcal)) applyStatedKcal(result, parts);
+
   if (forceEstimate) {
     result.status = "estimate";
     result.questions = [];
