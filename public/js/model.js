@@ -322,3 +322,19 @@ export function weekRecap(days, start) {
     travelDays: week.filter((d) => d.hours && Math.abs(d.hours - 24) >= 1).length,
   };
 }
+
+// ---------- distance to goal ----------
+// Days to reach the goal at a steady daily deficit (or surplus when gaining).
+export function goalPlan(currentKg, goalKg, fromDay, rates = [500, 800, 1000]) {
+  if (currentKg == null || goalKg == null) return null;
+  const diffKg = currentKg - goalKg; // positive: weight to lose
+  const done = Math.abs(diffKg) < 0.1;
+  return {
+    diffKg,
+    direction: done ? "reached" : diffKg > 0 ? "lose" : "gain",
+    plans: rates.map((kcal) => {
+      const days = done ? 0 : Math.ceil((Math.abs(diffKg) * KCAL_PER_KG) / kcal);
+      return { kcal, days, day: addDays(fromDay, days) };
+    }),
+  };
+}

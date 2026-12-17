@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { bmr, walkMets, dayExpenditure, buildModel, addDays, trendSeries, medalFor, dayHours, weekRecap, weekStartOf } from "../public/js/model.js";
+import { bmr, walkMets, dayExpenditure, buildModel, addDays, trendSeries, medalFor, dayHours, weekRecap, weekStartOf, goalPlan } from "../public/js/model.js";
 
 const profile = { sex: "male", birth_year: 2001, height_cm: 180, start_weight_kg: 80, goal_weight_kg: 76, goal_rate_kg_week: -0.4, step_overlap: 1 };
 
@@ -96,4 +96,14 @@ test("weekly recap counts medals and compares expected vs actual weight", () => 
   assert.equal(r.workoutMinutes, 240);
   assert.ok(r.trendKg < 0);
   assert.ok(Math.abs(r.expectedKg - (r.totalBalance / 7700)) < 1e-9);
+});
+
+test("goal plan: days to goal at 500, 800 and 1000 kcal a day", () => {
+  const g = goalPlan(80, 75, "2026-01-01"); // 5 kg = 38,500 kcal
+  assert.equal(g.direction, "lose");
+  assert.deepEqual(g.plans.map((p) => p.days), [77, 49, 39]);
+  assert.equal(g.plans[0].day, "2026-03-19");
+  assert.equal(goalPlan(70, 72, "2026-01-01").direction, "gain");
+  assert.equal(goalPlan(75.05, 75, "2026-01-01").direction, "reached");
+  assert.equal(goalPlan(null, 75, "2026-01-01"), null);
 });

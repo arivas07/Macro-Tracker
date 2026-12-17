@@ -1,5 +1,5 @@
 // MacTrack service worker: app shell works offline; API calls always go to the network.
-const CACHE = "mactrack-v4";
+const CACHE = "mactrack-v5";
 const SHELL = ["/", "/index.html", "/styles.css", "/js/app.js", "/js/api.js", "/js/model.js", "/js/charts.js", "/js/views.js", "/js/place.js", "/js/snaps.js", "/manifest.webmanifest", "/icons/icon.svg", "/icons/icon-192.png", "/icons/apple-touch-icon.png"];
 
 self.addEventListener("install", (e) => {

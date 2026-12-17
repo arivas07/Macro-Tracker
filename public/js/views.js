@@ -2,7 +2,7 @@ import { api, auth } from "./api.js";
 import { addSnap, listSnaps, deleteSnap, retrySnap } from "./snaps.js";
 import { detectPlace, cachedPlace, placeMode, setPlaceOverride } from "./place.js";
 import {
-  ACTIVITIES, activityKcal, addDays, medalFor, weekRecap, weekStartOf, buildModel, daysBetween, fmtWeight, fromKg, toKg, targetFor, KG_PER_LB, KCAL_PER_KG,
+  ACTIVITIES, activityKcal, addDays, medalFor, weekRecap, weekStartOf, goalPlan, buildModel, daysBetween, fmtWeight, fromKg, toKg, targetFor, KG_PER_LB, KCAL_PER_KG,
 } from "./model.js";
 import { renderChart, shortDate } from "./charts.js";
 
@@ -189,6 +189,8 @@ export async function renderToday() {
         <div class="meter"><span style="width:${Math.min(100, (eaten / target) * 100).toFixed(1)}%"></span></div>
         <div class="small muted">Target ${k(target)} kcal${p.goal_rate_kg_week ? ` (${goalWords(p)})` : " (maintain)"} · <b>${left >= 0 ? `${k(left)} left` : `${k(-left)} over`}</b></div>` : ""}
     </div>
+
+    ${goalCard(model, p)}
 
     <div class="card">
       <div class="macros">
@@ -388,6 +390,40 @@ function wireWeekStrip() {
     state.day = b.dataset.day;
     renderToday();
   }));
+}
+
+// ---------- distance to goal ----------
+function goalCard(model, p) {
+  if (!p.goal_weight_kg) return `<a class="card goalcard empty" href="#/me"><span class="small muted">Set a goal weight under <b>Me</b> to see how far away it is.</span></a>`;
+  const today = localDay();
+  const last = [...model.days].reverse().find((r) => r.trend != null);
+  const nowKg = last ? last.trend : p.start_weight_kg;
+  const g = goalPlan(nowKg, p.goal_weight_kg, today);
+  if (!g) return "";
+  const u = units();
+  const w = (kgv) => (u === "metric" ? kgv : kgv / KG_PER_LB).toFixed(1);
+  if (g.direction === "reached") {
+    return `<div class="card goalcard"><div class="row spread"><h2 style="margin:0">Goal</h2><span class="small muted">${w(p.goal_weight_kg)} ${wUnit()}</span></div><p style="margin:8px 0 0"><b>You're at your goal.</b> Switch your pace to Maintain under Me.</p></div>`;
+  }
+  // Progress from the heaviest (or lightest, when gaining) point in recent history.
+  const ws = model.days.filter((r) => r.trend != null).map((r) => r.trend);
+  const startKg = ws.length ? (g.direction === "lose" ? Math.max(...ws, nowKg) : Math.min(...ws, nowKg)) : nowKg;
+  const pct = Math.max(0, Math.min(100, (Math.abs(startKg - nowKg) / Math.abs(startKg - p.goal_weight_kg || 1)) * 100));
+  const verb = g.direction === "lose" ? "deficit" : "surplus";
+  const date = (d) => new Date(d + "T12:00:00").toLocaleDateString(undefined, { month: "short", day: "numeric", ...(d.slice(0, 4) !== today.slice(0, 4) ? { year: "numeric" } : {}) });
+  const pace = model.prediction?.goalDay && model.prediction.goalDay !== "reached" ? model.prediction.goalDay : null;
+  return `<div class="card goalcard">
+    <div class="row spread" style="align-items:baseline">
+      <h2 style="margin:0">Goal</h2>
+      <span class="small muted num">${w(nowKg)} → ${w(p.goal_weight_kg)} ${wUnit()}</span>
+    </div>
+    <div class="goalaway"><span class="big num">${w(Math.abs(g.diffKg))}</span> <span class="unit">${wUnit()} to ${g.direction}</span></div>
+    <div class="meter"><span style="width:${pct.toFixed(1)}%"></span></div>
+    <div class="goalplans">
+      ${g.plans.map((pl) => `<div><div class="tiny">${g.direction === "lose" ? "−" : "+"}${pl.kcal.toLocaleString()}/day</div><b class="num">${pl.days.toLocaleString()} days</b><div class="tiny">${date(pl.day)}</div></div>`).join("")}
+    </div>
+    <p class="tiny" style="margin-top:8px">Days at a steady daily ${verb} of 500, 800 or 1,000 kcal, from your trend weight (${u === "metric" ? "7,700 kcal ≈ 1 kg" : "3,500 kcal ≈ 1 lb"}).${pace ? ` At your recent pace: around <b>${date(pace)}</b>.` : ""}</p>
+  </div>`;
 }
 
 // ---------- Snap & go (Today) ----------

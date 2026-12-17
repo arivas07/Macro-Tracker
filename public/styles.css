@@ -262,3 +262,12 @@ select option { background: #1a1f44; }
 .recapmedals { display: grid; grid-template-columns: repeat(3, 1fr); text-align: center; margin-top: 12px; }
 .recapmedals > div { display: flex; flex-direction: column; align-items: center; gap: 2px; }
 .recapmedals b { font-size: 22px; }
+
+/* Goal */
+.goalcard.empty { display: block; text-decoration: none; }
+.goalaway { margin: 6px 0 2px; }
+.goalaway .big { font-size: 34px; font-weight: 800; letter-spacing: -0.02em; }
+.goalaway .unit { color: var(--text-2); font-size: 15px; }
+.goalplans { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; text-align: center; margin-top: 10px; }
+.goalplans > div { background: rgba(255, 255, 255, 0.06); border-radius: 12px; padding: 8px 4px; }
+.goalplans b { display: block; font-size: 17px; margin: 1px 0; }
