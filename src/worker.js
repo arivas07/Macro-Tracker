@@ -1,9 +1,10 @@
 // MacTrack API: accounts, food / activity / steps / weight logs, and
 // Claude-powered macro estimates from photos or descriptions.
 import Anthropic from "@anthropic-ai/sdk";
+import { normalizeEstimate, parseLooseJson } from "./normalize.js";
 
 const ESTIMATE_MODEL = "claude-opus-5-5";
-const ESTIMATES_PER_DAY = 80;
+const ESTIMATES_PER_DAY = { claude: 80, free: 40 }; // free stays inside Workers AI's daily allowance
 
 export default {
   async fetch(request, env) {
@@ -111,7 +112,7 @@ async function route(request, env, url) {
   const { pathname } = url;
   const method = request.method;
 
-  if (pathname === "/api/health") return json({ ok: true, ai: Boolean(env.ANTHROPIC_API_KEY) });
+  if (pathname === "/api/health") return json({ ok: true, ai: aiEngine(env) });
   if (pathname === "/api/signup" && method === "POST") return signup(request, env);
   if (pathname === "/api/login" && method === "POST") return login(request, env);
   if (pathname === "/api/sync" && method === "POST") return healthSync(request, env);
@@ -128,6 +129,9 @@ async function route(request, env, url) {
   if (pathname === "/api/history" && method === "GET") return history(env, userId, url);
   if (pathname === "/api/day" && method === "GET") return getDay(env, userId, day(url.searchParams.get("date")));
   if (pathname === "/api/recent-foods" && method === "GET") return recentFoods(env, userId);
+  if (pathname === "/api/food-search" && method === "GET") return foodSearch(url);
+  let bc;
+  if ((bc = pathname.match(/^\/api\/barcode\/(\d{6,14})$/)) && method === "GET") return barcodeLookup(bc[1]);
   if (pathname === "/api/estimate" && method === "POST") return estimate(request, env, userId);
 
   if (pathname === "/api/foods" && method === "POST") return addFood(request, env, userId);
@@ -193,7 +197,8 @@ async function me(env, userId) {
   return json({
     username: user.username,
     hasSyncToken: Boolean(user.sync_token_hash),
-    ai: Boolean(env.ANTHROPIC_API_KEY),
+    ai: Boolean(aiEngine(env)),
+    aiEngine: aiEngine(env),
     profile,
   });
 }
@@ -329,7 +334,7 @@ function foodFields(b) {
     protein: num(b.protein, { min: 0, max: 1000, name: "protein" }) ?? 0,
     carbs: num(b.carbs, { min: 0, max: 2000, name: "carbs" }) ?? 0,
     fat: num(b.fat, { min: 0, max: 1000, name: "fat" }) ?? 0,
-    source: ["manual", "photo", "describe", "recent"].includes(b.source) ? b.source : "manual",
+    source: ["manual", "photo", "describe", "recent", "package"].includes(b.source) ? b.source : "manual",
     confidence: ["low", "medium", "high"].includes(b.confidence) ? b.confidence : null,
   };
 }
@@ -485,10 +490,17 @@ When to ask instead of estimating:
 
 If the photo or text is not food or drink, return status "estimate" with no items and explain in notes.`;
 
+// Claude when an Anthropic key is set, otherwise Cloudflare's free Workers AI.
+const FREE_MODEL = "@cf/meta/llama-4-scout-17b-16e-instruct";
+function aiEngine(env) {
+  if (env.ANTHROPIC_API_KEY) return "claude";
+  if (env.AI) return "free";
+  return null;
+}
+
 async function estimate(request, env, userId) {
-  if (!env.ANTHROPIC_API_KEY) {
-    throw new HttpError(503, "AI estimates are not set up yet: add the ANTHROPIC_API_KEY secret in Cloudflare.");
-  }
+  const engine = aiEngine(env);
+  if (!engine) throw new HttpError(503, "AI estimates are not set up on this server.");
   const b = await body(request);
   const description = text(b.description, 2000);
   const image = typeof b.image === "string" ? b.image : null;
@@ -512,7 +524,7 @@ async function estimate(request, env, userId) {
   )
     .bind(userId, today)
     .first();
-  if (usage.count > ESTIMATES_PER_DAY) throw new HttpError(429, "You hit today's estimate limit. Enter this one by hand.");
+  if (usage.count > ESTIMATES_PER_DAY[engine]) throw new HttpError(429, "You hit today's estimate limit. Enter this one by hand.");
 
   const profile = await env.DB.prepare("SELECT location FROM profiles WHERE user_id = ?").bind(userId).first();
   const location = text(b.location, 80) || profile?.location;
@@ -529,9 +541,23 @@ async function estimate(request, env, userId) {
   }
   if (forceEstimate) lines.push("A best guess is required now: set status to \"estimate\" and ask nothing further.");
 
+  const raw = engine === "claude"
+    ? await claudeEstimate(env, media, data, lines.join("\n"))
+    : await freeEstimate(env, image, lines.join("\n"));
+  const result = normalizeEstimate(raw);
+  if (forceEstimate) {
+    result.status = "estimate";
+    result.questions = [];
+  }
+  result.round = round + 1;
+  result.engine = engine;
+  return json(result);
+}
+
+async function claudeEstimate(env, media, data, promptText) {
   const content = [];
   if (data) content.push({ type: "image", source: { type: "base64", media_type: media, data } });
-  content.push({ type: "text", text: lines.join("\n") });
+  content.push({ type: "text", text: promptText });
 
   const client = new Anthropic({ apiKey: env.ANTHROPIC_API_KEY, baseURL: env.ANTHROPIC_BASE_URL || undefined });
   let response;
@@ -563,23 +589,100 @@ async function estimate(request, env, userId) {
   if (response.stop_reason === "refusal") throw new HttpError(422, "The AI declined this one. Enter it by hand.");
   if (response.stop_reason === "max_tokens") throw new HttpError(502, "The estimate was cut off. Try again.");
   const textBlock = response.content.find((c) => c.type === "text");
-  let result;
   try {
-    result = JSON.parse(textBlock?.text || "");
+    return JSON.parse(textBlock?.text || "");
   } catch {
     throw new HttpError(502, "The AI answer could not be read. Try again.");
   }
-  if (forceEstimate) {
-    result.status = "estimate";
-    result.questions = [];
+}
+
+const FREE_FORMAT_HINT = `Reply with only a JSON object, no other text, in exactly this shape:
+{"status":"need_info" or "estimate","questions":[{"question":"...","options":["...","..."]}],"meal_name":"...","items":[{"name":"...","portion":"...","kcal":0,"protein_g":0,"carbs_g":0,"fat_g":0}],"confidence":"low" or "medium" or "high","kcal_low":0,"kcal_high":0,"notes":"..."}`;
+
+async function freeEstimate(env, imageDataUri, promptText) {
+  const userContent = imageDataUri
+    ? [{ type: "image_url", image_url: { url: imageDataUri } }, { type: "text", text: promptText }]
+    : promptText;
+  const messages = [
+    { role: "system", content: `${ESTIMATE_SYSTEM}\n\n${FREE_FORMAT_HINT}` },
+    { role: "user", content: userContent },
+  ];
+  const run = (extra) => env.AI.run(FREE_MODEL, { messages, max_tokens: 1500, temperature: 0.2, ...extra });
+  let out;
+  try {
+    out = await run({ response_format: { type: "json_schema", json_schema: ESTIMATE_SCHEMA } });
+  } catch (err) {
+    console.error("free estimate (json mode) failed, retrying as text", err?.message);
+    try {
+      out = await run({});
+    } catch (err2) {
+      console.error("free estimate failed", err2?.message);
+      const msg = String(err2?.message || "");
+      if (/neuron|quota|limit|4006|3036/i.test(msg)) throw new HttpError(429, "Today's free AI allowance is used up. It resets at midnight UTC; enter this one by hand.");
+      throw new HttpError(502, "The free AI had a problem. Try again, or enter it by hand.");
+    }
   }
-  result.items = (result.items || []).map((i) => ({
-    ...i,
-    kcal: Math.max(0, Math.round(i.kcal)),
-    protein_g: Math.max(0, Math.round(i.protein_g)),
-    carbs_g: Math.max(0, Math.round(i.carbs_g)),
-    fat_g: Math.max(0, Math.round(i.fat_g)),
-  }));
-  result.round = round + 1;
-  return json(result);
+  const parsed = parseLooseJson(out?.response ?? out);
+  if (!parsed) throw new HttpError(502, "The AI answer could not be read. Try again, or describe it a bit differently.");
+  return parsed;
+}
+
+// ---------- packaged food (Open Food Facts, free, no key) ----------
+const OFF_HEADERS = { "user-agent": "MacTrack/1.0 (personal calorie tracker)" };
+const OFF_FIELDS = "code,product_name,product_name_en,generic_name,brands,quantity,serving_size,serving_quantity,nutriments,image_front_small_url";
+
+function offProduct(p) {
+  const nm = p.nutriments || {};
+  const per100 = {
+    kcal: Number(nm["energy-kcal_100g"] ?? (nm.energy_100g ? nm.energy_100g / 4.184 : NaN)),
+    protein: Number(nm.proteins_100g),
+    carbs: Number(nm.carbohydrates_100g),
+    fat: Number(nm.fat_100g),
+  };
+  if (!Number.isFinite(per100.kcal)) return null;
+  for (const k of ["protein", "carbs", "fat"]) if (!Number.isFinite(per100[k])) per100[k] = 0;
+  const servingG = Number(p.serving_quantity);
+  return {
+    code: p.code,
+    name: String(p.product_name_en || p.product_name || p.generic_name || "Packaged food").trim(),
+    brand: String(p.brands || "").split(",")[0].trim(),
+    quantity: p.quantity || "",
+    serving: Number.isFinite(servingG) && servingG > 0 ? { label: p.serving_size || `${servingG} g`, grams: servingG } : null,
+    per100,
+    image: p.image_front_small_url || null,
+  };
+}
+
+async function cachedJson(url) {
+  const cache = caches.default;
+  const key = new Request(url);
+  const hit = await cache.match(key);
+  if (hit) return hit.json();
+  let res;
+  try {
+    res = await fetch(url, { headers: OFF_HEADERS });
+  } catch {
+    throw new HttpError(502, "The food database didn't answer. Try again.");
+  }
+  if (res.status === 404) return null;
+  if (!res.ok) throw new HttpError(502, "The food database is busy. Try again in a moment.");
+  const data = await res.json();
+  await cache.put(key, new Response(JSON.stringify(data), { headers: { "content-type": "application/json", "cache-control": "max-age=86400" } }));
+  return data;
+}
+
+async function barcodeLookup(code) {
+  const data = await cachedJson(`https://world.openfoodfacts.org/api/v2/product/${code}.json?fields=${OFF_FIELDS}`);
+  const product = data && data.status === 1 && data.product ? offProduct({ code, ...data.product }) : null;
+  if (!product) throw new HttpError(404, "That barcode isn't in the food database yet. Try the photo or describe tab.");
+  return json({ product });
+}
+
+async function foodSearch(url) {
+  const q = text(url.searchParams.get("q"), 80);
+  if (!q || q.length < 2) return json({ products: [] });
+  const api = `https://world.openfoodfacts.org/cgi/search.pl?search_terms=${encodeURIComponent(q)}&search_simple=1&action=process&json=1&page_size=20&sort_by=unique_scans_n&fields=${OFF_FIELDS}`;
+  const data = await cachedJson(api);
+  const products = (data?.products || []).map(offProduct).filter(Boolean).slice(0, 15);
+  return json({ products });
 }

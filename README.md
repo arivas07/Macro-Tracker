@@ -8,9 +8,14 @@ your weight is heading.
 
 ## How it works
 
-- **Intake**: photo or description → Claude estimates each item's calories and
+- **Intake**: photo or description → AI estimates each item's calories and
   macros, asks up to 3 quick questions when the answer would move the number a
   lot, and gives a likely range. Everything is editable before you log it.
+  The free engine is Cloudflare Workers AI (no key, ~40 estimates a day); if
+  the optional `ANTHROPIC_API_KEY` secret is set, Claude is used instead.
+- **Package**: scan a barcode (live camera or a photo of it), type the digits,
+  or search by name. Nutrition comes from Open Food Facts (worldwide, no key);
+  pick 1 serving, 100 g, the whole pack, or any grams.
   Manual entry and one-tap "recent foods" too.
 - **Burn**: resting burn (Mifflin-St Jeor, or Katch-McArdle with body fat %) ×
   1.2, plus steps above a sedentary baseline, plus workouts (net METs: weights,
@@ -41,8 +46,10 @@ Cloudflare Worker (`src/worker.js`) + static assets (`public/`) + D1
    directory containing static files", it built a commit without
    `wrangler.jsonc` (such as the first README-only commit) or the root
    directory points somewhere else.
-2. Add the secret **ANTHROPIC_API_KEY** (Worker → Settings → Variables and
-   Secrets → Add → type *Secret*). Without it, everything but AI estimates works.
+2. Nothing else is required: the Workers AI binding (`AI`) comes from
+   `wrangler.jsonc`. Optional: add the secret **ANTHROPIC_API_KEY** (Worker →
+   Settings → Variables and Secrets → Add → type *Secret*) for sharper
+   estimates from Claude.
 3. Open the site, create your account. The first account is the owner; sign-ups
    then close (set a variable `ALLOW_SIGNUPS=true` to reopen them).
 
@@ -51,7 +58,6 @@ Cloudflare Worker (`src/worker.js`) + static assets (`public/`) + D1
 ```bash
 npm install
 npm run db:init:local
-echo "ANTHROPIC_API_KEY=sk-ant-..." > .dev.vars
 npm run dev
 npm test
 ```

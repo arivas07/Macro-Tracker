@@ -214,3 +214,6 @@ th:first-child, td:first-child { text-align: left; }
 code.token { display: block; word-break: break-all; background: var(--card-2); padding: 10px; border-radius: 10px; font-size: 13px; user-select: all; }
 ol.steps { padding-left: 20px; margin: 0; }
 ol.steps li { margin-bottom: 8px; font-size: 14px; }
+
+.seg.modes button { font-size: 12px; padding: 7px 2px; line-height: 1.15; }
+.seg.modes .si { display: block; font-size: 17px; margin-bottom: 2px; }

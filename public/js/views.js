@@ -298,7 +298,7 @@ function macroCell(name, v, target, color) {
     <div class="bar"><span style="width:${Math.min(100, (v / (target || 1)) * 100).toFixed(1)}%;background:${color}"></span></div></div>`;
 }
 function foodRow(f) {
-  const src = { photo: "📷", describe: "💬", recent: "↺", manual: "" }[f.source] || "";
+  const src = { photo: "📷", describe: "💬", recent: "↺", package: "▦", manual: "" }[f.source] || "";
   return `<li style="flex-wrap:wrap">
     <details class="grow">
       <summary style="list-style:none;cursor:pointer">
@@ -328,6 +328,7 @@ function defaultMeal() {
 }
 
 export function renderAdd() {
+  stopScanner();
   const mode = state.foodMode;
   if (!state.estimate) state.estimate = { meal: defaultMeal(), image: null, description: "", answers: [], result: null, busy: false };
   const est = state.estimate;
@@ -337,8 +338,8 @@ export function renderAdd() {
     <h1>Add food</h1>
     <p class="small muted" style="margin-top:-8px">Logging to <b>${dayLabel(state.day)}</b>${state.me.profile.location ? ` · in ${esc(state.me.profile.location)}` : ""}</p>
     <div class="chips" id="meals">${["breakfast", "lunch", "dinner", "snack", "drink"].map((m) => `<button class="chip ${est.meal === m ? "on" : ""}" data-meal="${m}">${m[0].toUpperCase() + m.slice(1)}</button>`).join("")}</div>
-    <div class="seg" id="modes">
-      ${[["photo", "📷 Photo"], ["describe", "💬 Describe"], ["manual", "✎ Manual"], ["recent", "↺ Recent"]].map(([m, l]) => `<button data-mode="${m}" class="${mode === m ? "on" : ""}">${l}</button>`).join("")}
+    <div class="seg modes" id="modes">
+      ${[["photo", "📷", "Photo"], ["describe", "💬", "Describe"], ["package", "▦", "Package"], ["manual", "✎", "Manual"], ["recent", "↺", "Recent"]].map(([m, i, l]) => `<button data-mode="${m}" class="${mode === m ? "on" : ""}"><span class="si">${i}</span>${l}</button>`).join("")}
     </div>
     <div id="pane"></div>`;
   view().querySelectorAll("[data-meal]").forEach((b) => (b.onclick = () => { est.meal = b.dataset.meal; renderAdd(); }));
@@ -346,10 +347,11 @@ export function renderAdd() {
   const pane = view().querySelector("#pane");
 
   if ((mode === "photo" || mode === "describe") && aiOff) {
-    pane.innerHTML = `<div class="card"><p><b>AI estimates aren't switched on yet.</b></p><p class="small muted">Add your Anthropic API key in Cloudflare as a secret named ANTHROPIC_API_KEY, then reload. Until then, use Manual.</p></div>`;
+    pane.innerHTML = `<div class="card"><p><b>AI estimates aren't available right now.</b></p><p class="small muted">Use Package for anything with a barcode, or Manual.</p></div>`;
     return;
   }
   if (mode === "photo" || mode === "describe") return renderEstimatePane(pane, mode);
+  if (mode === "package") return renderPackagePane(pane);
   if (mode === "manual") return renderManualPane(pane);
   return renderRecentPane(pane);
 }
@@ -437,6 +439,7 @@ function renderResult(el, mode) {
       <div class="row spread"><h2>${esc(r.meal_name || "Your meal")}</h2><div class="kc num" style="font-size:20px;font-weight:800" id="total">${k(total)}</div></div>
       <p class="range">Likely ${k(r.kcal_low)}–${k(r.kcal_high)} kcal · ${r.confidence} confidence${r.status === "need_info" ? " (best guess so far)" : ""}</p>
       ${r.notes ? `<p class="small muted">${esc(r.notes)}</p>` : ""}
+      ${r.engine === "free" ? `<p class="tiny">Free AI estimate: give portions a quick sanity check before logging.</p>` : ""}
       <div class="items">
         ${r.items.map((it, i) => `
           <div class="item" data-i="${i}">
@@ -905,4 +908,203 @@ function drawSync(el, token) {
     state.me.hasSyncToken = true;
     drawSync(el, r.token);
   };
+}
+
+// ---------- Packaged food: barcode + search (Open Food Facts) ----------
+let scanner = null;
+export function stopScanner() {
+  if (scanner) {
+    try { scanner.reset(); } catch { /* ignore */ }
+    scanner = null;
+  }
+}
+
+function loadZxing() {
+  if (window.ZXing) return Promise.resolve(window.ZXing);
+  return new Promise((resolve, reject) => {
+    const s = document.createElement("script");
+    s.src = "/vendor/zxing.min.js";
+    s.onload = () => resolve(window.ZXing);
+    s.onerror = () => reject(new Error("Couldn't load the scanner."));
+    document.head.appendChild(s);
+  });
+}
+
+function makeReader(ZXing) {
+  const hints = new Map();
+  const F = ZXing.BarcodeFormat;
+  hints.set(ZXing.DecodeHintType.POSSIBLE_FORMATS, [F.EAN_13, F.EAN_8, F.UPC_A, F.UPC_E]);
+  hints.set(ZXing.DecodeHintType.TRY_HARDER, true);
+  return new ZXing.BrowserMultiFormatReader(hints, 300);
+}
+
+function renderPackagePane(pane) {
+  const ps = state.pkg || (state.pkg = { query: "", results: null, product: null });
+  if (ps.product) return renderProduct(pane, ps.product);
+  pane.innerHTML = `
+    <div class="card">
+      <h2>Scan a barcode</h2>
+      <div id="cam" hidden><video id="video" playsinline muted style="width:100%;border-radius:12px;background:#000;max-height:260px;object-fit:cover"></video>
+        <p class="tiny" style="margin-top:6px">Hold the barcode flat, about a hand's length away.</p>
+        <button class="btn ghost block" id="stopCam" style="margin-top:6px">Stop camera</button></div>
+      <div class="grid2" id="scanBtns">
+        <button class="btn" id="live">📷 Live scan</button>
+        <label class="btn ghost" style="margin:0">🖼 From photo<input type="file" accept="image/*" id="bcPhoto" hidden></label>
+      </div>
+      <form class="inline-form" id="codeForm" style="margin-top:10px">
+        <input name="code" inputmode="numeric" pattern="[0-9]*" placeholder="Or type the numbers under the barcode">
+        <button class="btn ghost" type="submit">Look up</button>
+      </form>
+    </div>
+    <div class="card">
+      <h2>Search packaged food</h2>
+      <form class="inline-form" id="searchForm">
+        <input name="q" placeholder="e.g. Pocari Sweat, Kinder Bueno" value="${esc(ps.query)}">
+        <button class="btn ghost" type="submit">Search</button>
+      </form>
+      <ul class="list" id="results" style="margin-top:8px">${ps.results ? resultRows(ps.results) : ""}</ul>
+      <p class="tiny" style="margin-top:8px">From Open Food Facts, a free worldwide database. For meals without a package, use Photo or Describe.</p>
+    </div>`;
+
+  const lookup = async (code) => {
+    code = String(code || "").replace(/\D/g, "");
+    if (code.length < 6) return toast("That barcode looks too short.");
+    try {
+      const { product } = await api("GET", `/api/barcode/${code}`);
+      stopScanner();
+      ps.product = product;
+      renderAdd();
+    } catch (err) {
+      toast(err.message);
+    }
+  };
+
+  pane.querySelector("#codeForm").onsubmit = (e) => { e.preventDefault(); lookup(new FormData(e.target).get("code")); };
+  pane.querySelector("#searchForm").onsubmit = async (e) => {
+    e.preventDefault();
+    ps.query = new FormData(e.target).get("q").trim();
+    if (ps.query.length < 2) return;
+    const list = pane.querySelector("#results");
+    list.innerHTML = `<li><span class="spinner"></span></li>`;
+    try {
+      const { products } = await api("GET", `/api/food-search?q=${encodeURIComponent(ps.query)}`);
+      ps.results = products;
+      list.innerHTML = resultRows(products);
+      bindResults();
+    } catch (err) {
+      list.innerHTML = "";
+      toast(err.message);
+    }
+  };
+  const bindResults = () => pane.querySelectorAll("[data-pick]").forEach((b) => (b.onclick = () => {
+    ps.product = ps.results[Number(b.dataset.pick)];
+    renderAdd();
+  }));
+  bindResults();
+
+  pane.querySelector("#live").onclick = async () => {
+    if (!navigator.mediaDevices?.getUserMedia) return toast("This browser can't open the camera here. Use From photo.");
+    try {
+      const ZXing = await loadZxing();
+      stopScanner();
+      scanner = makeReader(ZXing);
+      pane.querySelector("#cam").hidden = false;
+      pane.querySelector("#scanBtns").hidden = true;
+      await scanner.decodeFromConstraints({ video: { facingMode: "environment" } }, pane.querySelector("#video"), (result) => {
+        if (result) {
+          if (navigator.vibrate) navigator.vibrate(60);
+          lookup(result.getText());
+        }
+      });
+    } catch (err) {
+      stopScanner();
+      pane.querySelector("#cam").hidden = true;
+      pane.querySelector("#scanBtns").hidden = false;
+      toast(err?.name === "NotAllowedError" ? "Camera access was blocked. Allow it in Settings, or use From photo." : "Couldn't start the camera. Use From photo.");
+    }
+  };
+  pane.querySelector("#stopCam").onclick = () => {
+    stopScanner();
+    pane.querySelector("#cam").hidden = true;
+    pane.querySelector("#scanBtns").hidden = false;
+  };
+  pane.querySelector("#bcPhoto").onchange = async (e) => {
+    const file = e.target.files[0];
+    if (!file) return;
+    try {
+      const ZXing = await loadZxing();
+      const url = URL.createObjectURL(file);
+      const result = await makeReader(ZXing).decodeFromImageUrl(url);
+      URL.revokeObjectURL(url);
+      lookup(result.getText());
+    } catch {
+      toast("Couldn't read a barcode in that photo. Try closer, or type the numbers.");
+    }
+  };
+}
+
+function resultRows(products) {
+  if (!products.length) return `<li class="empty">Nothing found. Try the brand name, or Describe it instead.</li>`;
+  return products.map((p, i) => `
+    <li><div class="grow"><div class="name">${esc(p.name)}</div><div class="sub">${esc([p.brand, p.quantity].filter(Boolean).join(" · "))}</div></div>
+    <div class="kc num small">${k(p.per100.kcal)}<span class="tiny">/100g</span></div><button class="btn small" data-pick="${i}">Pick</button></li>`).join("");
+}
+
+// Pull a gram/ml amount out of "330 ml", "6 x 50 g" etc. so "whole pack" works.
+function packGrams(q) {
+  const m = String(q || "").replace(",", ".").match(/(?:(\d+)\s*[x×]\s*)?(\d+(?:\.\d+)?)\s*(kg|g|ml|cl|l)\b/i);
+  if (!m) return null;
+  const mult = { kg: 1000, g: 1, ml: 1, cl: 10, l: 1000 }[m[3].toLowerCase()];
+  return Number(m[2]) * mult * (m[1] ? Number(m[1]) : 1);
+}
+
+function renderProduct(pane, p) {
+  const ps = state.pkg;
+  const whole = packGrams(p.quantity);
+  const opts = [];
+  if (p.serving) opts.push({ label: `1 serving (${p.serving.label})`, g: p.serving.grams });
+  opts.push({ label: "100 g/ml", g: 100 });
+  if (whole && whole !== 100 && whole !== p.serving?.grams) opts.push({ label: `Whole pack (${p.quantity})`, g: whole });
+  let grams = ps.grams || opts[0].g;
+  const calc = () => {
+    const f = grams / 100;
+    return { kcal: p.per100.kcal * f, protein: p.per100.protein * f, carbs: p.per100.carbs * f, fat: p.per100.fat * f };
+  };
+  const draw = () => {
+    const c = calc();
+    pane.innerHTML = `
+      <div class="card">
+        <div class="row" style="align-items:flex-start">
+          ${p.image ? `<img src="${esc(p.image)}" alt="" style="width:64px;height:64px;object-fit:contain;border-radius:10px;background:#fff">` : ""}
+          <div class="grow"><h2 style="margin-bottom:2px">${esc(p.name)}</h2><div class="small muted">${esc([p.brand, p.quantity].filter(Boolean).join(" · "))}</div></div>
+        </div>
+        <div class="chips" style="margin-top:12px">${opts.map((o) => `<button class="chip ${Math.abs(o.g - grams) < 0.01 ? "on" : ""}" data-g="${o.g}">${esc(o.label)}</button>`).join("")}</div>
+        <label>Amount (g or ml)<input id="grams" type="number" inputmode="decimal" value="${Math.round(grams * 10) / 10}"></label>
+        <div class="grid3" style="text-align:center;margin:6px 0 12px">
+          <div><div class="tiny">kcal</div><b class="num" style="font-size:22px">${k(c.kcal)}</b></div>
+          <div><div class="tiny">Protein</div><b class="num">${Math.round(c.protein)} g</b></div>
+          <div><div class="tiny">Carbs · Fat</div><b class="num">${Math.round(c.carbs)} · ${Math.round(c.fat)} g</b></div>
+        </div>
+        <button class="btn block" id="logPkg">Log it</button>
+        <button class="btn ghost block" id="back" style="margin-top:8px">Back</button>
+        <p class="tiny" style="margin-top:8px">Per 100 g: ${k(p.per100.kcal)} kcal · P ${Math.round(p.per100.protein)} · C ${Math.round(p.per100.carbs)} · F ${Math.round(p.per100.fat)}</p>
+      </div>`;
+    pane.querySelectorAll("[data-g]").forEach((b) => (b.onclick = () => { grams = Number(b.dataset.g); ps.grams = grams; draw(); }));
+    pane.querySelector("#grams").onchange = (e) => { grams = Math.max(0, Number(e.target.value) || 0); ps.grams = grams; draw(); };
+    pane.querySelector("#back").onclick = () => { ps.product = null; ps.grams = null; renderAdd(); };
+    pane.querySelector("#logPkg").onclick = async () => {
+      const c2 = calc();
+      const r = await api("POST", "/api/foods", {
+        day: state.day, meal: state.estimate.meal, name: p.brand ? `${p.name} (${p.brand})` : p.name,
+        detail: `${Math.round(grams)} g`, kcal: Math.round(c2.kcal), protein: Math.round(c2.protein), carbs: Math.round(c2.carbs), fat: Math.round(c2.fat),
+        source: "package", confidence: "high",
+      }, { queue: true });
+      invalidate();
+      ps.product = null;
+      ps.grams = null;
+      toast(r?.queued ? "Saved offline" : `Logged ${k(c2.kcal)} kcal`);
+      location.hash = "#/";
+    };
+  };
+  draw();
 }

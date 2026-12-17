@@ -1,5 +1,5 @@
 import { auth, flushOutbox, watchOutbox } from "./api.js";
-import { state, renderLogin, renderToday, renderAdd, renderWorkout, renderTrends, renderMe, toast, localDay } from "./views.js";
+import { state, stopScanner, renderLogin, renderToday, renderAdd, renderWorkout, renderTrends, renderMe, toast, localDay } from "./views.js";
 import { api } from "./api.js";
 
 const routes = {
@@ -13,6 +13,7 @@ const routes = {
 let lastDay = localDay();
 
 async function router() {
+  stopScanner();
   const name = location.hash.replace(/^#\/?/, "").split("?")[0];
   if (name === "login" || !auth.token) {
     if (name !== "login") location.hash = "#/login";
